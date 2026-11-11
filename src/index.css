@@ -59,6 +59,13 @@
     visibility: hidden !important;
   }
 
+  /* Ensure element outline and highlight backgrounds are strictly screen-only */
+  .item {
+    outline: none !important;
+    background: none !important;
+    box-shadow: none !important;
+  }
+
   .test-sheet-mode .test-mark,
   .test-sheet-mode .test-mark * {
     display: block !important;

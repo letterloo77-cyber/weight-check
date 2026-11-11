@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   BILL,
   BillFormData,
@@ -8,11 +8,13 @@ import {
   formatWeight,
   ORIGIN_X_OFFSET_CM,
 } from '../layoutConfig';
+import { Lock, Unlock, RotateCcw } from 'lucide-react';
 
 export interface ItemOffsets {
   [itemId: string]: {
     dx: number; // in mm
     dy: number; // in mm
+    dpt?: number; // per-item font size adjustment in pt (+/-)
   };
 }
 
@@ -22,12 +24,24 @@ interface BillViewProps {
   globalOffsetY: number; // mm
   originXOffsetCm?: number; // cm
   itemOffsets: ItemOffsets;
+  normalFontSizePt?: number;
+  titleFontSizePt?: number;
+  netFontSizePt?: number;
+  fontScalePercent?: number;
+  spacingMode?: 'lock' | 'scale';
   showGrid?: boolean; // screen-only grid
   showTestMarks?: boolean; // test sheet ruler and marks
-  orientation?: '0' | '90' | '180' | '270';
-  previewRotated?: boolean;
   selectedItemId?: string | null;
-  onSelectItem?: (itemId: string) => void;
+  onSelectItem?: (itemId: string | null) => void;
+  onUpdateItemOffset?: (
+    itemId: string,
+    patch: Partial<{ dx: number; dy: number; dpt: number }>
+  ) => void;
+  onDragEnd?: () => void;
+  onResetItem?: (itemId: string) => void;
+  onToggleLockItem?: (itemId: string) => void;
+  lockedItemIds?: Record<string, boolean>;
+  snapToHalfMm?: boolean;
 }
 
 export const BillView: React.FC<BillViewProps> = ({
@@ -36,13 +50,36 @@ export const BillView: React.FC<BillViewProps> = ({
   globalOffsetY,
   originXOffsetCm = ORIGIN_X_OFFSET_CM,
   itemOffsets,
+  normalFontSizePt = 12,
+  titleFontSizePt = 20,
+  netFontSizePt = 15,
+  fontScalePercent = 100,
+  spacingMode = 'lock',
   showGrid = false,
   showTestMarks = false,
-  orientation = '90',
-  previewRotated = false,
   selectedItemId,
   onSelectItem,
+  onUpdateItemOffset,
+  onDragEnd,
+  onResetItem,
+  onToggleLockItem,
+  lockedItemIds = {},
+  snapToHalfMm = false,
 }) => {
+  // Drag state refs
+  const dragRef = useRef<{
+    active: boolean;
+    type: 'move' | 'nw' | 'ne' | 'se' | 'sw';
+    itemId: string;
+    startX: number;
+    startY: number;
+    startDx: number;
+    startDy: number;
+    startPt: number;
+    basePt: number;
+    scaleMultiplier: number;
+  } | null>(null);
+
   // Compute calculated values
   const w1Num = parseFloat(String(formData.w1Wt).replace(/[^0-9.-]/g, ''));
   const w2Num = parseFloat(String(formData.w2Wt).replace(/[^0-9.-]/g, ''));
@@ -84,6 +121,122 @@ export const BillView: React.FC<BillViewProps> = ({
     }
   };
 
+  // Helper to start dragging the body of an item
+  const handleItemPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    itemId: string,
+    currentDx: number,
+    currentDy: number
+  ) => {
+    // Only primary mouse button
+    if (e.button !== 0) return;
+    onSelectItem?.(itemId);
+
+    if (lockedItemIds[itemId]) {
+      return; // Locked item cannot be moved
+    }
+
+    const target = e.currentTarget;
+    target.setPointerCapture(e.pointerId);
+
+    dragRef.current = {
+      active: true,
+      type: 'move',
+      itemId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startDx: currentDx,
+      startDy: currentDy,
+      startPt: 0,
+      basePt: 0,
+      scaleMultiplier: 1,
+    };
+  };
+
+  // Helper to start resizing font via corner handles
+  const handleHandlePointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    itemId: string,
+    corner: 'nw' | 'ne' | 'se' | 'sw',
+    effectivePt: number,
+    basePt: number,
+    scaleMultiplier: number
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+
+    if (lockedItemIds[itemId]) return;
+
+    const target = e.currentTarget;
+    target.setPointerCapture(e.pointerId);
+
+    dragRef.current = {
+      active: true,
+      type: corner,
+      itemId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startDx: 0,
+      startDy: 0,
+      startPt: effectivePt,
+      basePt,
+      scaleMultiplier,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current || !dragRef.current.active) return;
+    const { type, itemId, startX, startY, startDx, startDy, startPt, basePt, scaleMultiplier } =
+      dragRef.current;
+
+    const billEl = document.getElementById('bill');
+    const billRect = billEl?.getBoundingClientRect();
+    const pixelsPerCm = billRect ? billRect.width / 21.5 : (96 / 2.54);
+
+    if (type === 'move') {
+      const deltaXmm = ((e.clientX - startX) / pixelsPerCm) * 10;
+      const deltaYmm = ((e.clientY - startY) / pixelsPerCm) * 10;
+      let newDx = startDx + deltaXmm;
+      let newDy = startDy + deltaYmm;
+
+      if (snapToHalfMm) {
+        newDx = Math.round(newDx / 0.5) * 0.5;
+        newDy = Math.round(newDy / 0.5) * 0.5;
+      } else {
+        newDx = Math.round(newDx * 10) / 10;
+        newDy = Math.round(newDy * 10) / 10;
+      }
+
+      onUpdateItemOffset?.(itemId, { dx: newDx, dy: newDy });
+    } else {
+      // Font corner handle resize
+      // In print coordinate system: 1 cm = 28.3465 pt (72 pt / 2.54 cm).
+      const ptPerPx = 28.3465 / pixelsPerCm;
+      let deltaPt = 0;
+      if (type === 'se' || type === 'sw') {
+        deltaPt = (e.clientY - startY) * ptPerPx;
+      } else {
+        deltaPt = -(e.clientY - startY) * ptPerPx;
+      }
+
+      const newEffectivePt = Math.max(6, Math.min(40, Math.round((startPt + deltaPt) * 10) / 10));
+      const newDpt = Math.round(((newEffectivePt / scaleMultiplier) - basePt) * 10) / 10;
+      onUpdateItemOffset?.(itemId, { dpt: newDpt });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current && dragRef.current.active) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch (err) {
+        // Ignore if pointer capture already released
+      }
+      dragRef.current = null;
+      onDragEnd?.();
+    }
+  };
+
   return (
     <div
       id="bill"
@@ -92,6 +245,12 @@ export const BillView: React.FC<BillViewProps> = ({
         width: '21.5cm',
         height: '14cm',
         backgroundColor: 'transparent',
+      }}
+      onClick={(e) => {
+        // Deselect if clicking on empty bill space
+        if (e.target === e.currentTarget) {
+          onSelectItem?.(null);
+        }
       }}
     >
       {/* 1cm Screen-only calibration grid */}
@@ -264,14 +423,36 @@ export const BillView: React.FC<BillViewProps> = ({
         }
 
         const displayText = item.text !== undefined ? item.text : getFieldValue(item.field);
-        const itemOffset = itemOffsets[item.id] || { dx: 0, dy: 0 };
+        const itemOffset = itemOffsets[item.id] || { dx: 0, dy: 0, dpt: 0 };
         const totalOffsetXmm = globalOffsetX + itemOffset.dx;
         const totalOffsetYmm = globalOffsetY + itemOffset.dy;
 
-        // Positioning formulas:
-        // Left-aligned: left: calc(Xcm + globalOffsetX + itemDx + ORIGIN_X_OFFSET_CM)
-        // Right-aligned: right: calc(21.5cm - Xcm - globalOffsetX - itemDx - ORIGIN_X_OFFSET_CM)
-        // Vertical: top: calc(Ycm - 0.195em + globalOffsetY + itemDy)
+        // Base font size & reference pitch per item classification
+        const basePt =
+          item.cls === 'title'
+            ? titleFontSizePt
+            : item.cls === 'net'
+            ? netFontSizePt
+            : normalFontSizePt;
+
+        const defaultPt = item.cls === 'title' ? 20 : item.cls === 'net' ? 15 : 12;
+        const defaultPitchCm = item.cls === 'title' ? 0.5 : item.cls === 'net' ? 0.5 : 0.254;
+
+        // Calculate effective font size: (base + perItemDpt) * scaleMultiplier
+        const itemDpt = itemOffset.dpt || 0;
+        const scaleMultiplier = (fontScalePercent || 100) / 100;
+        const effectivePt = Math.max(4, Math.round((basePt + itemDpt) * scaleMultiplier * 10) / 10);
+
+        // Character spacing calculation
+        let letterSpacingStyle = '';
+        if (spacingMode === 'scale') {
+          const fontRatio = effectivePt / defaultPt;
+          const scaledPitchCm = defaultPitchCm * fontRatio;
+          letterSpacingStyle = `calc(${scaledPitchCm}cm - 0.6em)`;
+        } else {
+          letterSpacingStyle = `calc(${defaultPitchCm}cm - 0.6em)`;
+        }
+
         const isRightAlign = item.align === 'right';
 
         const style: React.CSSProperties = {
@@ -279,6 +460,9 @@ export const BillView: React.FC<BillViewProps> = ({
           whiteSpace: 'pre',
           lineHeight: 1,
           fontFamily: '"Courier New", Courier, monospace',
+          fontSize: `${effectivePt}pt`,
+          fontWeight: item.cls === 'title' || item.cls === 'net' ? 'bold' : 'normal',
+          letterSpacing: letterSpacingStyle,
           top: `calc(${item.y}cm - 0.195em + ${totalOffsetYmm}mm)`,
         };
 
@@ -289,27 +473,161 @@ export const BillView: React.FC<BillViewProps> = ({
         }
 
         const isSelected = selectedItemId === item.id;
+        const isLocked = !!lockedItemIds[item.id];
+
+        // Absolute coordinates in cm for tooltip readout
+        const currentAbsoluteXcm = item.x + originXOffsetCm + totalOffsetXmm / 10;
+        const currentAbsoluteYcm = item.y + totalOffsetYmm / 10;
 
         return (
           <div
             key={item.id}
             id={`item-${item.id}`}
-            onClick={() => onSelectItem?.(item.id)}
-            className={`item ${item.cls} ${
+            onPointerDown={(e) => handleItemPointerDown(e, item.id, itemOffset.dx, itemOffset.dy)}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={(e) => {
+              if (isSelected && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (isLocked) return;
+                const step = e.shiftKey ? 0.1 : 0.5;
+                const delta = e.deltaY < 0 ? step : -step;
+                const newEffectivePt = Math.max(
+                  6,
+                  Math.min(40, Math.round((effectivePt + delta) * 10) / 10)
+                );
+                const newDpt = Math.round(((newEffectivePt / scaleMultiplier) - basePt) * 10) / 10;
+                onUpdateItemOffset?.(item.id, { dpt: newDpt });
+                onDragEnd?.();
+              }
+            }}
+            className={`item ${item.cls} select-none ${
               isSelected
-                ? 'outline-2 outline-dashed outline-amber-500 bg-amber-500/10 cursor-pointer'
-                : onSelectItem
-                ? 'hover:outline-1 hover:outline-dashed hover:outline-blue-400/60 cursor-pointer'
-                : ''
+                ? 'z-20 cursor-move'
+                : 'hover:outline-1 hover:outline-dashed hover:outline-blue-400/60 cursor-pointer'
             }`}
-            style={style}
-            title={`${item.id} [X:${item.x}cm, Y:${item.y}cm] ${
-              itemOffset.dx || itemOffset.dy
-                ? `(dx:${itemOffset.dx}mm, dy:${itemOffset.dy}mm)`
-                : ''
-            }`}
+            style={{
+              ...style,
+              cursor: isSelected ? (isLocked ? 'not-allowed' : 'move') : 'pointer',
+            }}
           >
             {displayText}
+
+            {/* SCREEN-ONLY: Interactive Selection Box with 8 Handles and Floating Toolbar */}
+            {isSelected && (
+              <div
+                className="screen-only absolute -inset-1 border-2 border-dashed border-amber-500 bg-amber-500/10 pointer-events-none z-30"
+                style={{ touchAction: 'none' }}
+              >
+                {/* Floating Tooltip and Toolbar beside the selection */}
+                <div
+                  className="screen-only absolute bottom-full mb-1.5 left-0 flex items-center gap-1.5 bg-stone-900/95 text-stone-100 px-2 py-1 rounded-md border border-amber-500/60 shadow-2xl text-[10px] font-mono pointer-events-auto select-none whitespace-nowrap"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span className="font-bold text-amber-400">
+                    X {currentAbsoluteXcm.toFixed(2)} cm, Y {currentAbsoluteYcm.toFixed(2)} cm, {effectivePt.toFixed(1)} pt
+                  </span>
+
+                  {isLocked && (
+                    <span className="px-1 py-0.2 bg-red-900/60 text-red-300 rounded text-[9px] font-bold">
+                      LOCKED
+                    </span>
+                  )}
+
+                  {/* Lock / Unlock Toggle Button */}
+                  <button
+                    type="button"
+                    onClick={() => onToggleLockItem?.(item.id)}
+                    className={`p-1 rounded cursor-pointer transition ${
+                      isLocked
+                        ? 'bg-amber-500/20 text-amber-400 hover:bg-amber-500/30'
+                        : 'text-stone-400 hover:text-stone-200 hover:bg-stone-800'
+                    }`}
+                    title={isLocked ? 'Unlock item for movement' : 'Lock item to prevent accidental movement'}
+                  >
+                    {isLocked ? <Lock className="w-3 h-3 text-amber-400" /> : <Unlock className="w-3 h-3" />}
+                  </button>
+
+                  {/* Reset this item to original defaults */}
+                  <button
+                    type="button"
+                    onClick={() => onResetItem?.(item.id)}
+                    className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-800 hover:bg-stone-750 text-stone-300 hover:text-amber-300 border border-stone-700 cursor-pointer transition"
+                    title="Reset this item to factory BILL default position and font size"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5 text-amber-400" />
+                    <span>Reset</span>
+                  </button>
+                </div>
+
+                {/* 8 Resizing / Movement Handles */}
+                {/* 4 Corner Handles (Drag to resize font) */}
+                <div
+                  onPointerDown={(e) =>
+                    handleHandlePointerDown(e, item.id, 'nw', effectivePt, basePt, scaleMultiplier)
+                  }
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  className={`absolute -top-1.5 -left-1.5 w-3 h-3 bg-amber-400 border border-stone-900 rounded-xs shadow-md pointer-events-auto ${
+                    isLocked ? 'cursor-not-allowed opacity-50' : 'cursor-nwse-resize'
+                  }`}
+                  title="Drag corner to resize font size"
+                />
+                <div
+                  onPointerDown={(e) =>
+                    handleHandlePointerDown(e, item.id, 'ne', effectivePt, basePt, scaleMultiplier)
+                  }
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  className={`absolute -top-1.5 -right-1.5 w-3 h-3 bg-amber-400 border border-stone-900 rounded-xs shadow-md pointer-events-auto ${
+                    isLocked ? 'cursor-not-allowed opacity-50' : 'cursor-nesw-resize'
+                  }`}
+                  title="Drag corner to resize font size"
+                />
+                <div
+                  onPointerDown={(e) =>
+                    handleHandlePointerDown(e, item.id, 'se', effectivePt, basePt, scaleMultiplier)
+                  }
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  className={`absolute -bottom-1.5 -right-1.5 w-3 h-3 bg-amber-400 border border-stone-900 rounded-xs shadow-md pointer-events-auto ${
+                    isLocked ? 'cursor-not-allowed opacity-50' : 'cursor-nwse-resize'
+                  }`}
+                  title="Drag corner to resize font size"
+                />
+                <div
+                  onPointerDown={(e) =>
+                    handleHandlePointerDown(e, item.id, 'sw', effectivePt, basePt, scaleMultiplier)
+                  }
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  className={`absolute -bottom-1.5 -left-1.5 w-3 h-3 bg-amber-400 border border-stone-900 rounded-xs shadow-md pointer-events-auto ${
+                    isLocked ? 'cursor-not-allowed opacity-50' : 'cursor-nesw-resize'
+                  }`}
+                  title="Drag corner to resize font size"
+                />
+
+                {/* 4 Edge Handles (Inactive / side guides) */}
+                <div
+                  className="absolute -top-1.5 left-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-amber-500/60 border border-stone-900 rounded-xs shadow-sm pointer-events-auto cursor-default"
+                  title="Side handle"
+                />
+                <div
+                  className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-amber-500/60 border border-stone-900 rounded-xs shadow-sm pointer-events-auto cursor-default"
+                  title="Side handle"
+                />
+                <div
+                  className="absolute top-1/2 -left-1.5 -translate-y-1/2 w-2.5 h-2.5 bg-amber-500/60 border border-stone-900 rounded-xs shadow-sm pointer-events-auto cursor-default"
+                  title="Side handle"
+                />
+                <div
+                  className="absolute top-1/2 -right-1.5 -translate-y-1/2 w-2.5 h-2.5 bg-amber-500/60 border border-stone-900 rounded-xs shadow-sm pointer-events-auto cursor-default"
+                  title="Side handle"
+                />
+              </div>
+            )}
           </div>
         );
       })}
