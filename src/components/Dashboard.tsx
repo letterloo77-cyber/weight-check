@@ -8,8 +8,6 @@ import {
   AlertTriangle,
   FileText,
   Sliders,
-  ZoomIn,
-  ZoomOut,
   Sparkles,
   Info,
 } from 'lucide-react';
@@ -32,6 +30,14 @@ import {
   saveCalibrationToStorage,
   areConfigsEqual,
 } from '../calibrationStorage';
+import {
+  ScreenCalibration,
+  loadScreenCalibration,
+  saveScreenCalibration,
+  resetScreenCalibrationStorage,
+  loadLastPreviewZoom,
+  saveLastPreviewZoom,
+} from '../screenCalibration';
 
 interface DashboardProps {
   onLogout: () => void;
@@ -156,8 +162,76 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
 
   // UI Preview States
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
-  const [previewZoom, setPreviewZoom] = useState<number>(0.85);
+  // Always start at 100% (1:1 actual size) after login; remember last used zoom level separately
+  const [previewZoom, setPreviewZoom] = useState<number>(1.0);
+  const [lastRememberedZoom, setLastRememberedZoom] = useState<number>(() =>
+    loadLastPreviewZoom()
+  );
+  // Per-computer screen calibration (stored separately, NEVER included in Export/Import or print)
+  const [screenCal, setScreenCal] = useState<ScreenCalibration>(() => loadScreenCalibration());
+  const [isBrowserZoomed, setIsBrowserZoomed] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'form' | 'calibration'>('form');
+
+  const updatePreviewZoom = (nextZoom: number) => {
+    setPreviewZoom(nextZoom);
+    setLastRememberedZoom(nextZoom);
+    saveLastPreviewZoom(nextZoom);
+  };
+
+  const handleChangeMeasuredCm = (measured: number) => {
+    const saved = saveScreenCalibration(measured);
+    setScreenCal(saved);
+  };
+
+  const handleResetScreenCalibration = () => {
+    const reset = resetScreenCalibrationStorage();
+    setScreenCal(reset);
+  };
+
+  // Detect browser zoom != 100% using outer/inner width (top-level), visualViewport scale, and DPR change
+  useEffect(() => {
+    const initialDpr = window.devicePixelRatio || 1;
+    const checkZoom = () => {
+      let zoomed = false;
+
+      // Visual viewport pinch/zoom check
+      if (window.visualViewport && Math.abs(window.visualViewport.scale - 1) > 0.03) {
+        zoomed = true;
+      }
+
+      // Top-level outerWidth vs innerWidth ratio (skip inside iframes where outerWidth > innerWidth naturally)
+      try {
+        if (
+          window.self === window.top &&
+          window.outerWidth > 0 &&
+          window.innerWidth > 0
+        ) {
+          const ratio = window.outerWidth / window.innerWidth;
+          if (Math.abs(ratio - 1) > 0.05) {
+            zoomed = true;
+          }
+        }
+      } catch {
+        // Cross-origin iframe access denied; rely on DPR change and visualViewport
+      }
+
+      // DPR change relative to session start (catches Ctrl+/- even inside iframes)
+      const currentDpr = window.devicePixelRatio || 1;
+      if (Math.abs(currentDpr - initialDpr) > 0.02) {
+        zoomed = true;
+      }
+
+      setIsBrowserZoomed(zoomed);
+    };
+
+    checkZoom();
+    window.addEventListener('resize', checkZoom);
+    window.visualViewport?.addEventListener('resize', checkZoom);
+    return () => {
+      window.removeEventListener('resize', checkZoom);
+      window.visualViewport?.removeEventListener('resize', checkZoom);
+    };
+  }, []);
 
   // Determine if active configuration has unsaved changes
   const currentConfig: CalibrationConfig = {
@@ -940,6 +1014,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                 lastSavedAt={lastSavedAt}
                 selectedItemId={selectedItemId}
                 setSelectedItemId={setSelectedItemId}
+                measuredCm={screenCal.measuredCm}
+                screenScale={screenCal.screenScale}
+                onChangeMeasuredCm={handleChangeMeasuredCm}
+                onResetScreenCalibration={handleResetScreenCalibration}
               />
 
               {/* Collapsible Print Instructions Card below calibration */}
@@ -954,137 +1032,197 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
           )}
         </div>
 
-        {/* RIGHT COLUMN: Live Bill Preview (Sticky on desktop, stacked on mobile) */}
-        <div className="order-first lg:order-last lg:col-span-7 xl:col-span-7 2xl:col-span-7 sticky top-14 lg:top-[4.5rem] z-10 lg:z-auto flex flex-col space-y-2 lg:space-y-3">
+        {/* RIGHT COLUMN: Live Bill Preview (Sticky on desktop, scrollable 60vh panel above controls on small screens) */}
+        <div className="order-first lg:order-last lg:col-span-7 xl:col-span-7 2xl:col-span-7 lg:sticky lg:top-[4.5rem] z-10 lg:z-auto flex flex-col space-y-2 lg:space-y-2.5 min-w-0">
+          {/* Browser Zoom Warning (screen-only) */}
+          {isBrowserZoomed && (
+            <div className="screen-only flex items-center gap-2 bg-amber-500/15 border border-amber-400/50 text-amber-200 rounded-xl px-3.5 py-2 text-xs font-mono shadow-md">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Browser zoom is not 100%, the preview size may be off. Press Ctrl+0.</span>
+            </div>
+          )}
+
           {/* Preview Controls Bar */}
-          <div className="screen-only bg-stone-900 border border-stone-800 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-md">
-            <div className="flex items-center gap-2 font-mono text-xs text-stone-300">
-              <span className="font-bold text-amber-400">LIVE PREVIEW</span>
-              <span className="text-stone-600">|</span>
-              <span className="text-[11px] text-stone-400">
-                21.5 x 14.0 cm ({pageOrientation})
-              </span>
-              {isPreviewingSample && (
-                <span className="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded font-bold">
-                  Showing Sample Data (Form is empty)
+          <div className="screen-only bg-stone-900 border border-stone-800 rounded-xl px-3.5 py-2.5 flex flex-col gap-2 shadow-md">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-stone-300">
+                <span className="font-bold text-amber-400">LIVE PREVIEW</span>
+                <span className="text-stone-600">|</span>
+                <span className="text-[11px] text-stone-400">
+                  21.5 × 14.0 cm ({pageOrientation})
                 </span>
-              )}
+                {/* Required Actual Size / Zoom status badge */}
+                {Math.abs(previewZoom - 1.0) < 0.001 ? (
+                  <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded font-bold">
+                    Actual size: 1 cm = 1 cm
+                  </span>
+                ) : (
+                  <span className="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded font-bold">
+                    Zoom {Math.round(previewZoom * 100)}% (view only)
+                  </span>
+                )}
+                {Math.abs(screenCal.screenScale - 1) > 0.002 && (
+                  <span
+                    className="text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 px-2 py-0.5 rounded font-mono"
+                    title="Applied to on-screen preview only — never printed"
+                  >
+                    Screen cal: {screenCal.screenScale.toFixed(3)}×
+                  </span>
+                )}
+                {isPreviewingSample && (
+                  <span className="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded font-bold">
+                    Showing Sample Data (Form is empty)
+                  </span>
+                )}
+              </div>
             </div>
 
-            {/* Zoom / Scale Controls */}
-            <div className="flex items-center gap-2">
+            {/* View-Only Zoom Presets & Actual Size (1:1) */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map((level) => {
+                const isActive = Math.abs(previewZoom - level) < 0.001;
+                return (
+                  <button
+                    key={level}
+                    type="button"
+                    onClick={() => updatePreviewZoom(level)}
+                    className={`px-2.5 py-1 rounded border text-[11px] font-mono cursor-pointer transition ${
+                      isActive
+                        ? 'bg-amber-500 text-stone-950 border-amber-400 font-bold shadow-sm'
+                        : 'bg-stone-800 hover:bg-stone-700 text-stone-300 border-stone-700'
+                    }`}
+                    title={
+                      level === 1.0
+                        ? 'Actual Size 100% (view only)'
+                        : `Zoom ${Math.round(level * 100)}% (view only)`
+                    }
+                  >
+                    {Math.round(level * 100)}%
+                  </button>
+                );
+              })}
+
               <button
                 type="button"
-                onClick={() =>
-                  setPreviewZoom((z) => Math.max(0.4, Math.round((z - 0.1) * 10) / 10))
-                }
-                className="p-1.5 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded border border-stone-700 text-xs cursor-pointer"
-                title="Zoom Out"
+                onClick={() => updatePreviewZoom(1.0)}
+                className={`px-2.5 py-1 rounded border text-[11px] font-mono cursor-pointer transition ml-1 ${
+                  Math.abs(previewZoom - 1.0) < 0.001
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50 font-bold'
+                    : 'bg-stone-800 hover:bg-stone-700 text-stone-200 border-stone-600'
+                }`}
+                title="Reset view zoom to true 1:1 physical size (100%)"
               >
-                <ZoomOut className="w-3.5 h-3.5" />
+                Actual Size (1:1)
               </button>
-              <span className="text-xs font-mono text-stone-300 w-12 text-center">
-                {Math.round(previewZoom * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setPreviewZoom((z) => Math.min(1.4, Math.round((z + 0.1) * 10) / 10))
-                }
-                className="p-1.5 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded border border-stone-700 text-xs cursor-pointer"
-                title="Zoom In"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreviewZoom(0.85)}
-                className="px-2 py-1 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded border border-stone-700 text-[11px] font-mono cursor-pointer"
-                title="Reset zoom to Fit"
-              >
-                Fit
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreviewZoom(1.0)}
-                className="px-2 py-1 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded border border-stone-700 text-[11px] font-mono cursor-pointer"
-                title="True 100% 1:1 physical size"
-              >
-                100%
-              </button>
+
+              {Math.abs(lastRememberedZoom - 1.0) >= 0.001 &&
+                Math.abs(previewZoom - lastRememberedZoom) >= 0.001 && (
+                  <button
+                    type="button"
+                    onClick={() => updatePreviewZoom(lastRememberedZoom)}
+                    className="px-2 py-1 rounded border border-stone-700 bg-stone-950 hover:bg-stone-800 text-stone-400 hover:text-stone-200 text-[10px] font-mono cursor-pointer transition"
+                    title="Restore your last used zoom level (view only)"
+                  >
+                    Last: {Math.round(lastRememberedZoom * 100)}%
+                  </button>
+                )}
             </div>
           </div>
 
-          {/* Interactive Preview Canvas Container */}
-          <div className="bg-stone-900 border border-stone-800 rounded-xl p-3 sm:p-5 overflow-auto shadow-2xl flex items-center justify-center h-[280px] sm:h-[360px] lg:h-[calc(100vh-12rem)] max-h-[680px]">
-            {/* The scaled sheet wrapper for screen display */}
-            <div
-              className="transition-transform duration-75 ease-out origin-center"
-              style={{
-                transform: `scale(${previewZoom})`,
-                transformOrigin: 'center center',
-              }}
-            >
-              {/* Paper representation: continuous form with side sprocket perforations visually for operator convenience */}
+          {/* Interactive Preview Scroll Container — fixed physical sheet, never shrunk, scrollbars in both directions */}
+          <div className="preview-scroll-container bg-stone-900 border border-stone-800 rounded-xl overflow-auto shadow-2xl h-[60vh] lg:h-[calc(100vh-11.5rem)] w-full min-w-0 flex">
+            <div className="p-10 m-auto shrink-0" style={{ flex: 'none' }}>
+              {/* Layout spacer sized to exact scaled paper dimensions so scrollbars match visual sheet */}
               <div
-                className="relative bg-white text-black shadow-2xl rounded-sm border border-stone-300 select-none"
+                className="preview-spacer relative"
                 style={{
-                  width: '21.5cm',
-                  height: '14cm',
-                  boxShadow: '0 20px 45px rgba(0,0,0,0.6)',
+                  flex: 'none',
+                  width: `calc(21.5cm * ${previewZoom * screenCal.screenScale})`,
+                  height: `calc(14cm * ${previewZoom * screenCal.screenScale})`,
+                  minWidth: `calc(21.5cm * ${previewZoom * screenCal.screenScale})`,
+                  minHeight: `calc(14cm * ${previewZoom * screenCal.screenScale})`,
                 }}
               >
-                {/* Sprocket hole visual guide on left & right (Screen-only aesthetic) */}
-                <div className="screen-only absolute -left-6 top-0 bottom-0 w-6 flex flex-col justify-around items-center opacity-40 pointer-events-none">
-                  {Array.from({ length: 11 }, (_, i) => (
-                    <div
-                      key={`lh-${i}`}
-                      className="w-2.5 h-2.5 rounded-full border border-stone-500 bg-stone-300"
-                    />
-                  ))}
-                </div>
-                <div className="screen-only absolute -right-6 top-0 bottom-0 w-6 flex flex-col justify-around items-center opacity-40 pointer-events-none">
-                  {Array.from({ length: 11 }, (_, i) => (
-                    <div
-                      key={`rh-${i}`}
-                      className="w-2.5 h-2.5 rounded-full border border-stone-500 bg-stone-300"
-                    />
-                  ))}
-                </div>
-
-                {/* Perforation guide lines */}
-                <div className="screen-only absolute -top-3 left-0 right-0 h-3 flex items-center justify-center text-[9px] font-mono text-stone-500">
-                  --- Top Perforation Line (21.5 cm) ---
-                </div>
-                <div className="screen-only absolute -bottom-3 left-0 right-0 h-3 flex items-center justify-center text-[9px] font-mono text-stone-500">
-                  --- Bottom Perforation Line (14.0 cm) ---
-                </div>
-
-                {/* The actual #bill DOM element that gets printed (uses active working values instantly) */}
-                <BillView
-                  formData={previewData}
-                  globalOffsetX={globalOffsetX}
-                  globalOffsetY={globalOffsetY}
-                  originXOffsetCm={originXOffsetCm}
-                  itemOffsets={itemOffsets}
-                  normalFontSizePt={normalFontSizePt}
-                  titleFontSizePt={titleFontSizePt}
-                  netFontSizePt={netFontSizePt}
-                  fontScalePercent={fontScalePercent}
-                  spacingMode={spacingMode}
-                  showGrid={showGrid}
-                  showTestMarks={showTestMarks}
-                  selectedItemId={selectedItemId}
-                  onSelectItem={(id) => {
-                    setSelectedItemId(id);
+                {/* Transform wrapper anchored top-left; resets to transform: none in @media print */}
+                <div
+                  className="preview-scale-wrapper origin-top-left"
+                  style={{
+                    width: '21.5cm',
+                    height: '14cm',
+                    minWidth: '21.5cm',
+                    minHeight: '14cm',
+                    flex: 'none',
+                    transform: `scale(${previewZoom * screenCal.screenScale})`,
+                    transformOrigin: 'top left',
                   }}
-                  onUpdateItemOffset={handleUpdateItemOffset}
-                  onDragEnd={handleDragEnd}
-                  onResetItem={handleResetSingleItem}
-                  onToggleLockItem={handleToggleLockItem}
-                  lockedItemIds={lockedItemIds}
-                  snapToHalfMm={snapToHalfMm}
-                />
+                >
+                  {/* Fixed-size paper sheet: ALWAYS 21.5cm x 14cm physical units, never squeezed */}
+                  <div
+                    className="preview-sheet relative bg-white text-black shadow-2xl border border-stone-300 select-none"
+                    style={{
+                      width: '21.5cm',
+                      height: '14cm',
+                      minWidth: '21.5cm',
+                      minHeight: '14cm',
+                      flex: 'none',
+                      boxShadow: '0 20px 45px rgba(0,0,0,0.6)',
+                    }}
+                  >
+                    {/* Sprocket hole visual guide on left & right (Screen-only aesthetic) */}
+                    <div className="screen-only absolute -left-6 top-0 bottom-0 w-6 flex flex-col justify-around items-center opacity-40 pointer-events-none">
+                      {Array.from({ length: 11 }, (_, i) => (
+                        <div
+                          key={`lh-${i}`}
+                          className="w-2.5 h-2.5 rounded-full border border-stone-500 bg-stone-300"
+                        />
+                      ))}
+                    </div>
+                    <div className="screen-only absolute -right-6 top-0 bottom-0 w-6 flex flex-col justify-around items-center opacity-40 pointer-events-none">
+                      {Array.from({ length: 11 }, (_, i) => (
+                        <div
+                          key={`rh-${i}`}
+                          className="w-2.5 h-2.5 rounded-full border border-stone-500 bg-stone-300"
+                        />
+                      ))}
+                    </div>
+
+                    {/* Perforation guide lines */}
+                    <div className="screen-only absolute -top-4 left-0 right-0 h-3 flex items-center justify-center text-[9px] font-mono text-stone-500">
+                      --- Top Perforation Line (21.5 cm) ---
+                    </div>
+                    <div className="screen-only absolute -bottom-4 left-0 right-0 h-3 flex items-center justify-center text-[9px] font-mono text-stone-500">
+                      --- Bottom Perforation Line (14.0 cm) ---
+                    </div>
+
+                    {/* The actual #bill DOM element that gets printed (uses active working values instantly) */}
+                    <BillView
+                      formData={previewData}
+                      globalOffsetX={globalOffsetX}
+                      globalOffsetY={globalOffsetY}
+                      originXOffsetCm={originXOffsetCm}
+                      itemOffsets={itemOffsets}
+                      normalFontSizePt={normalFontSizePt}
+                      titleFontSizePt={titleFontSizePt}
+                      netFontSizePt={netFontSizePt}
+                      fontScalePercent={fontScalePercent}
+                      spacingMode={spacingMode}
+                      showGrid={showGrid}
+                      showTestMarks={showTestMarks}
+                      selectedItemId={selectedItemId}
+                      onSelectItem={(id) => {
+                        setSelectedItemId(id);
+                      }}
+                      onUpdateItemOffset={handleUpdateItemOffset}
+                      onDragEnd={handleDragEnd}
+                      onResetItem={handleResetSingleItem}
+                      onToggleLockItem={handleToggleLockItem}
+                      lockedItemIds={lockedItemIds}
+                      snapToHalfMm={snapToHalfMm}
+                      previewZoom={previewZoom}
+                      screenScale={screenCal.screenScale}
+                    />
+                  </div>
+                </div>
               </div>
             </div>
           </div>

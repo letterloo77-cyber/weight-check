@@ -47,6 +47,27 @@
     transform: none !important;
   }
 
+  /* Ensure zoom / screenScale preview wrappers never scale or clip print output */
+  .preview-scroll-container,
+  .preview-spacer,
+  .preview-scale-wrapper,
+  .preview-sheet {
+    position: static !important;
+    transform: none !important;
+    width: 21.5cm !important;
+    height: 14cm !important;
+    min-width: 21.5cm !important;
+    min-height: 14cm !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: none !important;
+    overflow: visible !important;
+  }
+
   /* Screen-only preview elements are never printed */
   .screen-only {
     display: none !important;

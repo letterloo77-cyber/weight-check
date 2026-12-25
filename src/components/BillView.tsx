@@ -42,6 +42,8 @@ interface BillViewProps {
   onToggleLockItem?: (itemId: string) => void;
   lockedItemIds?: Record<string, boolean>;
   snapToHalfMm?: boolean;
+  previewZoom?: number;
+  screenScale?: number;
 }
 
 export const BillView: React.FC<BillViewProps> = ({
@@ -65,6 +67,8 @@ export const BillView: React.FC<BillViewProps> = ({
   onToggleLockItem,
   lockedItemIds = {},
   snapToHalfMm = false,
+  previewZoom = 1,
+  screenScale = 1,
 }) => {
   // Drag state refs
   const dragRef = useRef<{
@@ -189,9 +193,11 @@ export const BillView: React.FC<BillViewProps> = ({
     const { type, itemId, startX, startY, startDx, startDy, startPt, basePt, scaleMultiplier } =
       dragRef.current;
 
-    const billEl = document.getElementById('bill');
-    const billRect = billEl?.getBoundingClientRect();
-    const pixelsPerCm = billRect ? billRect.width / 21.5 : (96 / 2.54);
+    // Convert screen CSS pixels to paper cm using both current view zoom AND screenScale
+    // Standard CSS reference: 1 in = 96 px = 2.54 cm
+    const CSS_PX_PER_CM = 96 / 2.54;
+    const effectiveScale = Math.max(0.05, previewZoom * screenScale);
+    const pixelsPerCm = CSS_PX_PER_CM * effectiveScale;
 
     if (type === 'move') {
       const deltaXmm = ((e.clientX - startX) / pixelsPerCm) * 10;
@@ -211,7 +217,7 @@ export const BillView: React.FC<BillViewProps> = ({
     } else {
       // Font corner handle resize
       // In print coordinate system: 1 cm = 28.3465 pt (72 pt / 2.54 cm).
-      const ptPerPx = 28.3465 / pixelsPerCm;
+      const ptPerPx = (72 / 2.54) / pixelsPerCm;
       let deltaPt = 0;
       if (type === 'se' || type === 'sw') {
         deltaPt = (e.clientY - startY) * ptPerPx;
@@ -244,6 +250,9 @@ export const BillView: React.FC<BillViewProps> = ({
       style={{
         width: '21.5cm',
         height: '14cm',
+        minWidth: '21.5cm',
+        minHeight: '14cm',
+        flex: 'none',
         backgroundColor: 'transparent',
       }}
       onClick={(e) => {
@@ -357,7 +366,7 @@ export const BillView: React.FC<BillViewProps> = ({
               />
               <span
                 className="font-mono text-[7pt] block transform -translate-x-1/2"
-                style={{ marginTop: '1px' }}
+                style={{ marginTop: '0.04cm' }}
               >
                 {cm}
               </span>
@@ -387,7 +396,9 @@ export const BillView: React.FC<BillViewProps> = ({
                   backgroundColor: '#000',
                 }}
               />
-              <span className="font-mono text-[7pt] ml-1">{cm}</span>
+              <span className="font-mono text-[7pt]" style={{ marginLeft: '0.1cm' }}>
+                {cm}
+              </span>
             </div>
           );
         })}
@@ -400,7 +411,7 @@ export const BillView: React.FC<BillViewProps> = ({
             top: 0,
             bottom: 0,
             width: '0.5pt',
-            borderRight: '1px dashed #666',
+            borderRight: '0.5pt dashed #666',
           }}
         />
         <div
@@ -410,7 +421,7 @@ export const BillView: React.FC<BillViewProps> = ({
             right: 0,
             bottom: 0,
             height: '0.5pt',
-            borderBottom: '1px dashed #666',
+            borderBottom: '0.5pt dashed #666',
           }}
         />
       </div>

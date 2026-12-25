@@ -19,6 +19,7 @@ import {
   Lock,
   Unlock,
   Crosshair,
+  Monitor,
 } from 'lucide-react';
 import { BILL } from '../layoutConfig';
 import { ItemOffsets } from './BillView';
@@ -229,6 +230,10 @@ interface CalibrationPanelProps {
   lastSavedAt: string | null;
   selectedItemId: string | null;
   setSelectedItemId: (id: string | null) => void;
+  measuredCm: number;
+  screenScale: number;
+  onChangeMeasuredCm: (val: number) => void;
+  onResetScreenCalibration: () => void;
 }
 
 export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
@@ -274,10 +279,22 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
   lastSavedAt,
   selectedItemId,
   setSelectedItemId,
+  measuredCm,
+  screenScale,
+  onChangeMeasuredCm,
+  onResetScreenCalibration,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [activeCategory, setActiveCategory] = useState<string>('all');
+  const [measuredInput, setMeasuredInput] = useState<string>(measuredCm.toFixed(2));
+  const [isMeasuredFocused, setIsMeasuredFocused] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isMeasuredFocused) {
+      setMeasuredInput(measuredCm.toFixed(2));
+    }
+  }, [measuredCm, isMeasuredFocused]);
 
   // Auto-scroll table when selected item changes
   useEffect(() => {
@@ -1612,6 +1629,154 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
               <span>Arrow keys nudge 0.1; Shift + Arrow nudges 1.0 (or 0.5 pt).</span>
             </span>
             <span>{filteredItems.length} items shown</span>
+          </div>
+        </div>
+
+        {/* 4. SCREEN CALIBRATION (Per-computer, view-only, separate from bill calibration) */}
+        <div className="bg-stone-950/60 p-4 rounded-xl border border-stone-800 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-stone-850">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 bg-cyan-500/20 text-cyan-400 rounded-lg">
+                <Monitor className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-bold text-stone-200 text-xs uppercase tracking-wider">
+                  Screen Calibration
+                </h3>
+                <p className="text-[10px] text-stone-400 font-mono">
+                  One-time setup per computer — preview only, never printed
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onResetScreenCalibration}
+              className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded bg-stone-800 hover:bg-stone-700 text-stone-300 hover:text-white border border-stone-700 cursor-pointer transition"
+              title="Reset screen calibration to 10.00 cm (1.000x)"
+            >
+              <RotateCcw className="w-3 h-3 text-cyan-400" />
+              <span>Reset screen calibration</span>
+            </button>
+          </div>
+
+          <p className="text-[11px] text-stone-300 leading-relaxed">
+            Hold a physical ruler against the bar below (drawn at CSS{' '}
+            <span className="text-cyan-300 font-bold">10 cm</span>) and enter the length you
+            actually measure. The preview will scale so 21.5 × 14 cm matches real paper on this
+            monitor.
+          </p>
+
+          {/* Raw CSS 10 cm calibration bar — never scaled by previewZoom or screenScale */}
+          <div className="overflow-x-auto py-2 px-1 bg-stone-900 rounded-lg border border-stone-800">
+            <div
+              className="relative bg-cyan-500/20 border-2 border-cyan-400 rounded-xs select-none"
+              style={{
+                width: '10cm',
+                minWidth: '10cm',
+                height: '1.1cm',
+                flex: 'none',
+              }}
+              aria-label="10 cm screen calibration bar"
+            >
+              {/* Tick marks every 0.5 cm */}
+              {Array.from({ length: 21 }, (_, idx) => {
+                const posCm = idx * 0.5;
+                const isWhole = idx % 2 === 0;
+                return (
+                  <div
+                    key={`cal-tick-${posCm}`}
+                    className="absolute bottom-0 bg-cyan-300"
+                    style={{
+                      left: `${posCm}cm`,
+                      width: '0.5pt',
+                      height: isWhole ? '0.35cm' : '0.2cm',
+                    }}
+                  />
+                );
+              })}
+              {/* Whole cm labels */}
+              {Array.from({ length: 11 }, (_, cm) => (
+                <span
+                  key={`cal-lbl-${cm}`}
+                  className="absolute top-0.5 text-[9px] font-mono font-bold text-cyan-200 leading-none"
+                  style={{
+                    left: `${cm}cm`,
+                    transform:
+                      cm === 0
+                        ? 'translateX(2px)'
+                        : cm === 10
+                        ? 'translateX(calc(-100% - 2px))'
+                        : 'translateX(-50%)',
+                  }}
+                >
+                  {cm}
+                </span>
+              ))}
+              <div className="absolute inset-x-0 bottom-[0.38cm] text-center text-[10px] font-mono font-bold text-cyan-100 pointer-events-none">
+                10 cm
+              </div>
+            </div>
+          </div>
+
+          {/* Measured cm input + computed screenScale readout */}
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-xs font-mono text-stone-300">
+              <span>Measured length (cm):</span>
+              <input
+                type="number"
+                step="0.05"
+                min="2"
+                max="30"
+                value={measuredInput}
+                onFocus={() => setIsMeasuredFocused(true)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setMeasuredInput(val);
+                  const parsed = parseFloat(val);
+                  if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 30) {
+                    onChangeMeasuredCm(parsed);
+                  }
+                }}
+                onBlur={() => {
+                  setIsMeasuredFocused(false);
+                  const parsed = parseFloat(measuredInput);
+                  if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 30) {
+                    onChangeMeasuredCm(parsed);
+                  } else {
+                    setMeasuredInput(measuredCm.toFixed(2));
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const parsed = parseFloat(measuredInput);
+                    if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 30) {
+                      onChangeMeasuredCm(parsed);
+                    }
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                placeholder="10.0"
+                className="w-24 text-center py-1.5 px-2 bg-stone-900 border border-cyan-500/50 rounded-lg text-cyan-300 font-mono font-bold text-xs focus:outline-none focus:border-cyan-400"
+              />
+            </label>
+
+            <div className="flex items-center gap-2 text-[11px] font-mono bg-stone-900 border border-stone-800 rounded-lg px-2.5 py-1.5">
+              <span className="text-stone-400">screenScale:</span>
+              <span className="text-cyan-300 font-bold">
+                {screenScale.toFixed(4)}× (10 / {measuredCm.toFixed(2)})
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-start gap-2 text-[10px] font-mono text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5">
+            <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Keep browser zoom at <strong className="text-amber-200">100%</strong> (press{' '}
+              <strong className="text-amber-200">Ctrl+0</strong>). Screen calibration is saved on
+              this computer separately from bill calibration, is NOT included in Export/Import, and
+              is never used when printing or on the Test Sheet.
+            </span>
           </div>
         </div>
       </div>
