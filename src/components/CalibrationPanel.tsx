@@ -1,18 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
-  Sliders,
   RotateCcw,
   Printer,
   Grid,
   Search,
   Sparkles,
   Info,
-  Save,
-  Download,
-  Upload,
-  Undo2,
-  Redo2,
-  Check,
   Type,
   Maximize2,
   Columns,
@@ -23,7 +16,12 @@ import {
 } from 'lucide-react';
 import { BILL } from '../layoutConfig';
 import { ItemOffsets } from './BillView';
-import { CalibrationConfig } from '../calibrationStorage';
+import { ProfileBar } from './ProfileBar';
+import {
+  CalibrationProfile,
+  CopyScope,
+  ImportedProfileCandidate,
+} from '../profileStorage';
 
 interface HoldStepperButtonProps {
   onStep: () => void;
@@ -222,18 +220,34 @@ interface CalibrationPanelProps {
   ) => void;
   onPrintTestSheet: () => void;
   onResetFactoryDefaults: () => void;
-  onSaveCalibration: () => void;
   onRevertToSaved: () => void;
-  onExportSettings: () => void;
-  onImportSettings: (imported: Partial<CalibrationConfig>) => void;
-  isDirty: boolean;
-  lastSavedAt: string | null;
+  canRevert: boolean;
   selectedItemId: string | null;
   setSelectedItemId: (id: string | null) => void;
   measuredCm: number;
   screenScale: number;
   onChangeMeasuredCm: (val: number) => void;
   onResetScreenCalibration: () => void;
+  // Profile management props
+  profiles: CalibrationProfile[];
+  activeProfile: CalibrationProfile;
+  defaultProfileId: string | null;
+  saveStatus: 'saved' | 'saving';
+  profileStatusMessage: { type: 'success' | 'error' | 'info'; text: string } | null;
+  onDismissProfileStatusMessage: () => void;
+  onShowProfileStatusMessage: (type: 'success' | 'error' | 'info', text: string) => void;
+  onSelectProfile: (profileId: string) => void;
+  onCreateProfile: (name: string, mode: 'defaults' | 'copy') => void;
+  onDuplicateProfile: () => void;
+  onRenameProfile: (newName: string) => void;
+  onDeleteProfile: () => void;
+  onSetDefaultProfile: () => void;
+  onToggleLockProfile: () => void;
+  onRestoreSnapshot: (snapshotId: string) => void;
+  onCopyFromProfile: (sourceProfileId: string, scope: CopyScope) => void;
+  onExportSingleProfile: () => void;
+  onExportAllProfiles: () => void;
+  onImportCandidates: (candidates: ImportedProfileCandidate[]) => void;
 }
 
 export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
@@ -271,24 +285,39 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
   onUpdateItemOffset,
   onPrintTestSheet,
   onResetFactoryDefaults,
-  onSaveCalibration,
   onRevertToSaved,
-  onExportSettings,
-  onImportSettings,
-  isDirty,
-  lastSavedAt,
+  canRevert,
   selectedItemId,
   setSelectedItemId,
   measuredCm,
   screenScale,
   onChangeMeasuredCm,
   onResetScreenCalibration,
+  profiles,
+  activeProfile,
+  defaultProfileId,
+  saveStatus,
+  profileStatusMessage,
+  onDismissProfileStatusMessage,
+  onShowProfileStatusMessage,
+  onSelectProfile,
+  onCreateProfile,
+  onDuplicateProfile,
+  onRenameProfile,
+  onDeleteProfile,
+  onSetDefaultProfile,
+  onToggleLockProfile,
+  onRestoreSnapshot,
+  onCopyFromProfile,
+  onExportSingleProfile,
+  onExportAllProfiles,
+  onImportCandidates,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [measuredInput, setMeasuredInput] = useState<string>(measuredCm.toFixed(2));
   const [isMeasuredFocused, setIsMeasuredFocused] = useState<boolean>(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const isProfileLocked = activeProfile.isLocked;
 
   useEffect(() => {
     if (!isMeasuredFocused) {
@@ -419,28 +448,6 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
     }
   };
 
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const text = event.target?.result as string;
-        const parsed = JSON.parse(text);
-        if (typeof parsed === 'object' && parsed !== null) {
-          onImportSettings(parsed);
-        } else {
-          alert('Invalid calibration JSON file.');
-        }
-      } catch (err) {
-        alert('Failed to parse calibration JSON file.');
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
-
   // Filter items
   const filteredItems = BILL.filter((item) => {
     const matchesSearch =
@@ -516,154 +523,63 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
 
   return (
     <div className="bg-stone-900 border border-stone-800 rounded-xl overflow-hidden shadow-xl text-stone-100 flex flex-col">
-      {/* Hidden File Input for Import */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".json"
-        className="hidden"
-        onChange={handleFileInputChange}
+      {/* Sticky Profile Bar (Always visible at the top of the Calibration panel) */}
+      <ProfileBar
+        profiles={profiles}
+        activeProfile={activeProfile}
+        defaultProfileId={defaultProfileId}
+        saveStatus={saveStatus}
+        statusMessage={profileStatusMessage}
+        onDismissStatusMessage={onDismissProfileStatusMessage}
+        onShowStatusMessage={onShowProfileStatusMessage}
+        onSelectProfile={onSelectProfile}
+        onCreateProfile={onCreateProfile}
+        onDuplicateProfile={onDuplicateProfile}
+        onRenameProfile={onRenameProfile}
+        onDeleteProfile={onDeleteProfile}
+        onSetDefaultProfile={onSetDefaultProfile}
+        onToggleLockProfile={onToggleLockProfile}
+        onRestoreSnapshot={onRestoreSnapshot}
+        onCopyFromProfile={onCopyFromProfile}
+        onExportSingle={onExportSingleProfile}
+        onExportAll={onExportAllProfiles}
+        onImportCandidates={onImportCandidates}
+        onUndo={onUndo}
+        onRedo={onRedo}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        onRevertActive={onRevertToSaved}
+        canRevert={canRevert}
+        onResetAll={onResetFactoryDefaults}
+        modifiedItemsCount={modifiedItemsCount}
       />
-
-      {/* Sticky Top Header & Save Toolbar (Always visible while scrolling) */}
-      <div className="sticky top-0 z-20 bg-stone-900/95 backdrop-blur-md border-b border-stone-800 p-3 sm:p-4 space-y-2.5 shadow-md">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2">
-            <div className="p-1.5 bg-amber-500/20 text-amber-400 rounded-lg">
-              <Sliders className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold font-mono text-stone-100 uppercase tracking-wider">
-                  Calibration Control
-                </h2>
-                {modifiedItemsCount > 0 && (
-                  <span className="px-1.5 py-0.2 text-[10px] font-mono rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                    {modifiedItemsCount} custom
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Save Status Badge */}
-          <div className="flex items-center gap-1.5 text-xs font-mono">
-            {isDirty ? (
-              <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold animate-pulse">
-                <span className="w-2 h-2 rounded-full bg-amber-400" />
-                <span>Unsaved changes</span>
-              </span>
-            ) : (
-              <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                <Check className="w-3.5 h-3.5" />
-                <span>Saved ✓ {lastSavedAt ? `@ ${lastSavedAt}` : ''}</span>
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Primary Save, Undo/Redo & Backup Action Buttons */}
-        <div className="flex items-center gap-2 flex-wrap pt-1">
-          {/* Main Save Calibration Button */}
-          <button
-            type="button"
-            onClick={onSaveCalibration}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg font-mono font-bold text-xs transition cursor-pointer shadow-md ${
-              isDirty
-                ? 'bg-amber-500 hover:bg-amber-400 text-stone-950 shadow-amber-500/25 ring-2 ring-amber-400/50'
-                : 'bg-stone-800 hover:bg-stone-750 text-stone-200 border border-stone-700'
-            }`}
-            title="Save calibration offsets & text sizes to browser localStorage"
-          >
-            <Save className="w-4 h-4" />
-            <span>Save Calibration</span>
-          </button>
-
-          {/* Revert to Saved Button */}
-          <button
-            type="button"
-            onClick={onRevertToSaved}
-            disabled={!isDirty}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg font-mono text-xs border transition ${
-              isDirty
-                ? 'bg-stone-800 hover:bg-stone-700 text-stone-200 border-stone-700 cursor-pointer'
-                : 'bg-stone-900 text-stone-600 border-stone-850 cursor-not-allowed opacity-50'
-            }`}
-            title="Discard current unsaved changes and reload last saved calibration"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-            <span>Revert to Saved</span>
-          </button>
-
-          {/* Undo Button */}
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg font-mono text-xs border transition ${
-              canUndo
-                ? 'bg-stone-800 hover:bg-stone-700 text-stone-200 border-stone-700 cursor-pointer'
-                : 'bg-stone-900 text-stone-600 border-stone-850 cursor-not-allowed opacity-40'
-            }`}
-            title="Undo last movement or resize (Ctrl+Z)"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-            <span>Undo</span>
-          </button>
-
-          {/* Redo Button */}
-          <button
-            type="button"
-            onClick={onRedo}
-            disabled={!canRedo}
-            className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg font-mono text-xs border transition ${
-              canRedo
-                ? 'bg-stone-800 hover:bg-stone-700 text-stone-200 border-stone-700 cursor-pointer'
-                : 'bg-stone-900 text-stone-600 border-stone-850 cursor-not-allowed opacity-40'
-            }`}
-            title="Redo (Ctrl+Shift+Z or Ctrl+Y)"
-          >
-            <Redo2 className="w-3.5 h-3.5" />
-            <span>Redo</span>
-          </button>
-
-          {/* Export Settings */}
-          <button
-            type="button"
-            onClick={onExportSettings}
-            className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-750 text-stone-300 border border-stone-700 font-mono text-xs cursor-pointer transition"
-            title="Download calibration.json backup file"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export</span>
-          </button>
-
-          {/* Import Settings */}
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-750 text-stone-300 border border-stone-700 font-mono text-xs cursor-pointer transition"
-            title="Load calibration settings from a JSON file"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Import</span>
-          </button>
-
-          {/* Permanent Reset ALL to original Button */}
-          <button
-            type="button"
-            onClick={onResetFactoryDefaults}
-            className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-stone-900 hover:bg-red-950/40 text-stone-400 hover:text-red-300 border border-stone-800 hover:border-red-800/80 font-mono text-xs cursor-pointer transition ml-auto"
-            title="Reset ALL items, offsets, and font sizes to original factory defaults"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset ALL to original</span>
-          </button>
-        </div>
-      </div>
 
       {/* Main Scrollable Content */}
       <div className="p-4 space-y-5 text-xs font-mono">
+        {isProfileLocked && (
+          <div className="flex items-center justify-between gap-2 bg-red-950/50 border border-red-700/60 text-red-200 rounded-xl px-3.5 py-2.5 text-[11px]">
+            <span className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-red-400 shrink-0" />
+              <span>
+                <strong>{activeProfile.name}</strong> is locked. Controls below are read-only until
+                unlocked. Screen Calibration stays editable.
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={onToggleLockProfile}
+              className="px-2.5 py-1 rounded-lg bg-red-900/70 hover:bg-red-800 text-red-100 border border-red-600/60 font-bold cursor-pointer shrink-0 transition"
+            >
+              Unlock
+            </button>
+          </div>
+        )}
+
+        {/* Profile-owned controls wrapped in disabled fieldset when locked */}
+        <fieldset
+          disabled={isProfileLocked}
+          className={`contents ${isProfileLocked ? 'opacity-65' : ''}`}
+        >
         {/* Quick Toggles: Grid, Ruler, Snap to 0.5 mm & Test Sheet */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pb-4 border-b border-stone-800">
           {/* Show Grid */}
@@ -1631,6 +1547,7 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
             <span>{filteredItems.length} items shown</span>
           </div>
         </div>
+        </fieldset>
 
         {/* 4. SCREEN CALIBRATION (Per-computer, view-only, separate from bill calibration) */}
         <div className="bg-stone-950/60 p-4 rounded-xl border border-stone-800 space-y-3.5">

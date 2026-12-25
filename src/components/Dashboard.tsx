@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Scale,
   Printer,
@@ -9,7 +9,8 @@ import {
   FileText,
   Sliders,
   Sparkles,
-  Info,
+  Lock,
+  Star,
 } from 'lucide-react';
 import {
   BILL,
@@ -22,14 +23,32 @@ import {
 } from '../layoutConfig';
 import { BillView, ItemOffsets } from './BillView';
 import { CalibrationPanel } from './CalibrationPanel';
+import {
+  ImportConflictModal,
+  ResetProfileConfirmModal,
+} from './ProfileBar';
 import { PrintInstructionsCard } from './PrintInstructionsCard';
 import {
   CalibrationConfig,
   DEFAULT_CALIBRATION,
-  loadSavedCalibration,
-  saveCalibrationToStorage,
   areConfigsEqual,
 } from '../calibrationStorage';
+import {
+  CalibrationProfile,
+  CopyScope,
+  ImportedProfileCandidate,
+  ProfileStore,
+  appendSnapshot,
+  applyCopiedValues,
+  cloneConfig,
+  createProfile,
+  exportAllProfiles,
+  exportSingleProfile,
+  formatTimeNow,
+  loadProfileStore,
+  makeUniqueProfileName,
+  saveProfileStore,
+} from '../profileStorage';
 import {
   ScreenCalibration,
   loadScreenCalibration,
@@ -47,89 +66,236 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
   // Form state: NEVER stored in localStorage
   const [formData, setFormData] = useState<BillFormData>(INITIAL_FORM_DATA);
 
-  // Load saved calibration settings from localStorage (loaded automatically on startup)
-  const [savedConfig, setSavedConfig] = useState<CalibrationConfig>(() => {
-    return loadSavedCalibration().config;
-  });
-  const [lastSavedAt, setLastSavedAt] = useState<string | null>(() => {
-    return loadSavedCalibration().savedAt;
-  });
+  // Load calibration profiles store from localStorage (migrates legacy saved calibration into "Default" on first run)
+  // On login mount: default profile loads automatically; if none marked, last used profile loads.
+  const [profileStore, setProfileStore] = useState<ProfileStore>(() => loadProfileStore());
+  const profileStoreRef = useRef<ProfileStore>(profileStore);
+  profileStoreRef.current = profileStore;
+
+  const activeProfile: CalibrationProfile =
+    profileStore.profiles.find((p) => p.id === profileStore.activeProfileId) ||
+    profileStore.profiles[0];
+  const isProfileLocked = activeProfile.isLocked;
+  const isActiveDefault = activeProfile.id === profileStore.defaultProfileId;
+
+  const initialValues = activeProfile.values;
 
   // Active working calibration state (updates preview instantly as user types or clicks)
-  const [globalOffsetX, setGlobalOffsetX] = useState<number>(savedConfig.globalOffsetX);
-  const [globalOffsetY, setGlobalOffsetY] = useState<number>(savedConfig.globalOffsetY);
-  const [originXOffsetCm, setOriginXOffsetCm] = useState<number>(savedConfig.originXOffsetCm);
-  const [itemOffsets, setItemOffsets] = useState<ItemOffsets>(savedConfig.itemOffsets);
+  const [globalOffsetX, setGlobalOffsetX] = useState<number>(initialValues.globalOffsetX);
+  const [globalOffsetY, setGlobalOffsetY] = useState<number>(initialValues.globalOffsetY);
+  const [originXOffsetCm, setOriginXOffsetCm] = useState<number>(initialValues.originXOffsetCm);
+  const [itemOffsets, setItemOffsets] = useState<ItemOffsets>(() =>
+    JSON.parse(JSON.stringify(initialValues.itemOffsets || {}))
+  );
   const [normalFontSizePt, setNormalFontSizePt] = useState<number>(
-    savedConfig.normalFontSizePt ?? DEFAULT_CALIBRATION.normalFontSizePt
+    initialValues.normalFontSizePt ?? DEFAULT_CALIBRATION.normalFontSizePt
   );
   const [titleFontSizePt, setTitleFontSizePt] = useState<number>(
-    savedConfig.titleFontSizePt ?? DEFAULT_CALIBRATION.titleFontSizePt
+    initialValues.titleFontSizePt ?? DEFAULT_CALIBRATION.titleFontSizePt
   );
   const [netFontSizePt, setNetFontSizePt] = useState<number>(
-    savedConfig.netFontSizePt ?? DEFAULT_CALIBRATION.netFontSizePt
+    initialValues.netFontSizePt ?? DEFAULT_CALIBRATION.netFontSizePt
   );
   const [fontScalePercent, setFontScalePercent] = useState<number>(
-    savedConfig.fontScalePercent ?? DEFAULT_CALIBRATION.fontScalePercent
+    initialValues.fontScalePercent ?? DEFAULT_CALIBRATION.fontScalePercent
   );
   const [spacingMode, setSpacingMode] = useState<'lock' | 'scale'>(
-    savedConfig.spacingMode ?? DEFAULT_CALIBRATION.spacingMode
+    initialValues.spacingMode ?? DEFAULT_CALIBRATION.spacingMode
   );
-  const [showGrid, setShowGrid] = useState<boolean>(savedConfig.showGrid);
-  const [showTestMarks, setShowTestMarks] = useState<boolean>(savedConfig.showTestMarks);
+  const [showGrid, setShowGrid] = useState<boolean>(initialValues.showGrid);
+  const [showTestMarks, setShowTestMarks] = useState<boolean>(initialValues.showTestMarks);
   const [pageOrientation, setPageOrientation] = useState<'landscape' | 'portrait'>(
-    savedConfig.pageOrientation
+    initialValues.pageOrientation
   );
+  const [lockedItemIds, setLockedItemIds] = useState<Record<string, boolean>>(() => ({
+    ...(initialValues.lockedItemIds || {}),
+  }));
+  const [snapToHalfMm, setSnapToHalfMm] = useState<boolean>(initialValues.snapToHalfMm || false);
 
-  const [lockedItemIds, setLockedItemIds] = useState<Record<string, boolean>>(() => {
-    return savedConfig.lockedItemIds || {};
+  // Per-profile session baseline for "Revert" button
+  const sessionBaselineRef = useRef<Record<string, CalibrationConfig>>({
+    [activeProfile.id]: cloneConfig(initialValues),
   });
-  const [snapToHalfMm, setSnapToHalfMm] = useState<boolean>(() => {
-    return savedConfig.snapToHalfMm || false;
-  });
 
-  // History stack for Undo / Redo (at least 50 steps, up to 100 steps)
-  const [history, setHistory] = useState<ItemOffsets[]>([
-    JSON.parse(JSON.stringify(savedConfig.itemOffsets || {})),
-  ]);
-  const [historyIndex, setHistoryIndex] = useState<number>(0);
+  // Per-profile Undo / Redo history stacks (up to 100 steps each)
+  const [historyByProfile, setHistoryByProfile] = useState<
+    Record<string, { stack: ItemOffsets[]; index: number }>
+  >(() => ({
+    [activeProfile.id]: {
+      stack: [JSON.parse(JSON.stringify(initialValues.itemOffsets || {}))],
+      index: 0,
+    },
+  }));
 
-  const pushHistory = (newOffsets: ItemOffsets) => {
-    setHistory((prev) => {
-      const next = prev.slice(0, historyIndex + 1);
-      next.push(JSON.parse(JSON.stringify(newOffsets)));
-      if (next.length > 100) next.shift();
-      return next;
-    });
-    setHistoryIndex((prev) => Math.min(prev + 1, 99));
+  const activeHistory = historyByProfile[activeProfile.id] || {
+    stack: [JSON.parse(JSON.stringify(initialValues.itemOffsets || {}))],
+    index: 0,
   };
 
+  const pushHistory = useCallback(
+    (newOffsets: ItemOffsets, targetProfileId?: string) => {
+      const pid = targetProfileId || profileStoreRef.current.activeProfileId;
+      setHistoryByProfile((prev) => {
+        const cur = prev[pid] || { stack: [{}], index: 0 };
+        const nextStack = cur.stack.slice(0, cur.index + 1);
+        nextStack.push(JSON.parse(JSON.stringify(newOffsets || {})));
+        if (nextStack.length > 100) nextStack.shift();
+        const nextIndex = nextStack.length - 1;
+        return {
+          ...prev,
+          [pid]: { stack: nextStack, index: nextIndex },
+        };
+      });
+    },
+    []
+  );
+
   const handleUndo = () => {
-    if (historyIndex > 0) {
-      const prevIdx = historyIndex - 1;
-      const target = history[prevIdx];
-      setHistoryIndex(prevIdx);
+    if (isProfileLocked) return;
+    if (activeHistory.index > 0) {
+      const prevIdx = activeHistory.index - 1;
+      const target = activeHistory.stack[prevIdx];
+      setHistoryByProfile((prev) => ({
+        ...prev,
+        [activeProfile.id]: { stack: activeHistory.stack, index: prevIdx },
+      }));
       setItemOffsets(JSON.parse(JSON.stringify(target)));
     }
   };
 
   const handleRedo = () => {
-    if (historyIndex < history.length - 1) {
-      const nextIdx = historyIndex + 1;
-      const target = history[nextIdx];
-      setHistoryIndex(nextIdx);
+    if (isProfileLocked) return;
+    if (activeHistory.index < activeHistory.stack.length - 1) {
+      const nextIdx = activeHistory.index + 1;
+      const target = activeHistory.stack[nextIdx];
+      setHistoryByProfile((prev) => ({
+        ...prev,
+        [activeProfile.id]: { stack: activeHistory.stack, index: nextIdx },
+      }));
       setItemOffsets(JSON.parse(JSON.stringify(target)));
     }
   };
 
-  const canUndo = historyIndex > 0;
-  const canRedo = historyIndex < history.length - 1;
+  const canUndo = activeHistory.index > 0;
+  const canRedo = activeHistory.index < activeHistory.stack.length - 1;
+
+  // Profile UI status & modal states (in-memory only)
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
+  const [profileStatusMessage, setProfileStatusMessage] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+  const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
+
+  // Import conflict queue state
+  const [importQueue, setImportQueue] = useState<{
+    candidates: ImportedProfileCandidate[];
+    index: number;
+    defaultNameHint: string | null;
+  } | null>(null);
+
+  // Non-default profile print confirmation (in-memory per session)
+  const [skipNonDefaultPrintConfirm, setSkipNonDefaultPrintConfirm] = useState(false);
+  const [showNonDefaultPrintModal, setShowNonDefaultPrintModal] = useState(false);
+  const [dontAskAgainChecked, setDontAskAgainChecked] = useState(false);
+
+  const showStatus = useCallback(
+    (type: 'success' | 'error' | 'info', text: string) => {
+      setProfileStatusMessage({ type, text });
+    },
+    []
+  );
+
+  // Ref for auto-save debounce timer so switching profiles flushes strictly to the OLD profile id
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSaveRef = useRef<{
+    profileId: string;
+    config: CalibrationConfig;
+  } | null>(null);
+
+  // Central synchronous store updater that persists immediately to localStorage
+  const commitStore = useCallback((nextStore: ProfileStore) => {
+    profileStoreRef.current = nextStore;
+    saveProfileStore(nextStore);
+    setProfileStore(nextStore);
+  }, []);
+
+  const loadConfigIntoWorkingState = useCallback((cfg: CalibrationConfig) => {
+    const clean = cloneConfig(cfg);
+    setGlobalOffsetX(clean.globalOffsetX);
+    setGlobalOffsetY(clean.globalOffsetY);
+    setOriginXOffsetCm(clean.originXOffsetCm);
+    setItemOffsets(JSON.parse(JSON.stringify(clean.itemOffsets || {})));
+    setNormalFontSizePt(clean.normalFontSizePt);
+    setTitleFontSizePt(clean.titleFontSizePt);
+    setNetFontSizePt(clean.netFontSizePt);
+    setFontScalePercent(clean.fontScalePercent);
+    setSpacingMode(clean.spacingMode);
+    setShowGrid(clean.showGrid);
+    setShowTestMarks(clean.showTestMarks);
+    setPageOrientation(clean.pageOrientation);
+    setLockedItemIds({ ...(clean.lockedItemIds || {}) });
+    setSnapToHalfMm(!!clean.snapToHalfMm);
+  }, []);
+
+  // Flush any queued debounced edit into the OLD active profile id before switching/exporting/etc.
+  const flushPendingSave = useCallback(() => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+
+    const currentStore = profileStoreRef.current;
+    const target = currentStore.profiles.find((p) => p.id === pending.profileId);
+    if (!target || target.isLocked) {
+      setSaveStatus('saved');
+      return;
+    }
+
+    const cleanNext = cloneConfig(pending.config);
+    if (areConfigsEqual(cleanNext, target.values)) {
+      setSaveStatus('saved');
+      return;
+    }
+
+    const now = new Date();
+    const updatedProfiles = currentStore.profiles.map((p) => {
+      if (p.id !== pending.profileId) return p;
+      return {
+        ...p,
+        modifiedAt: now.toISOString(),
+        lastSavedTime: formatTimeNow(now),
+        values: cleanNext,
+        snapshots: appendSnapshot(p.snapshots, p.values, 'Before auto-save'),
+      };
+    });
+
+    commitStore({
+      ...currentStore,
+      profiles: updatedProfiles,
+    });
+    setSaveStatus('saved');
+  }, [commitStore]);
+
+  // Ensure pending edits are flushed on unmount / page unload
+  useEffect(() => {
+    const handleUnload = () => flushPendingSave();
+    window.addEventListener('beforeunload', handleUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      flushPendingSave();
+    };
+  }, [flushPendingSave]);
 
   // Partial offset updater for live moving and resizing
   const handleUpdateItemOffset = (
     itemId: string,
     patch: Partial<{ dx: number; dy: number; dpt: number }>
   ) => {
+    if (isProfileLocked) return;
     setItemOffsets((prev) => {
       const current = prev[itemId] || { dx: 0, dy: 0, dpt: 0 };
       return {
@@ -143,10 +309,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
   };
 
   const handleDragEnd = () => {
+    if (isProfileLocked) return;
     pushHistory(itemOffsets);
   };
 
   const handleResetSingleItem = (itemId: string) => {
+    if (isProfileLocked) return;
     const nextOffsets = { ...itemOffsets };
     delete nextOffsets[itemId];
     setItemOffsets(nextOffsets);
@@ -154,6 +322,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
   };
 
   const handleToggleLockItem = (itemId: string) => {
+    if (isProfileLocked) return;
     setLockedItemIds((prev) => ({
       ...prev,
       [itemId]: !prev[itemId],
@@ -233,7 +402,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
     };
   }, []);
 
-  // Determine if active configuration has unsaved changes
   const currentConfig: CalibrationConfig = {
     globalOffsetX,
     globalOffsetY,
@@ -251,7 +419,64 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
     snapToHalfMm,
   };
 
-  const isDirty = !areConfigsEqual(currentConfig, savedConfig);
+  // Auto-save edits strictly into the ACTIVE profile, 300 ms after the last change
+  useEffect(() => {
+    const currentStore = profileStoreRef.current;
+    const target = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!target || target.isLocked) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
+      setSaveStatus('saved');
+      return;
+    }
+
+    if (areConfigsEqual(currentConfig, target.values)) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
+      setSaveStatus('saved');
+      return;
+    }
+
+    pendingSaveRef.current = {
+      profileId: target.id,
+      config: cloneConfig(currentConfig),
+    };
+    setSaveStatus('saving');
+
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      flushPendingSave();
+    }, 300);
+  }, [
+    globalOffsetX,
+    globalOffsetY,
+    originXOffsetCm,
+    itemOffsets,
+    normalFontSizePt,
+    titleFontSizePt,
+    netFontSizePt,
+    fontScalePercent,
+    spacingMode,
+    showGrid,
+    showTestMarks,
+    pageOrientation,
+    lockedItemIds,
+    snapToHalfMm,
+    activeProfile.id,
+    activeProfile.isLocked,
+    flushPendingSave,
+  ]);
+
+  const activeBaseline = sessionBaselineRef.current[activeProfile.id] || activeProfile.values;
+  const canRevert = !areConfigsEqual(currentConfig, activeBaseline);
 
   // Global Keyboard Navigation for selected item & Undo/Redo
   useEffect(() => {
@@ -311,7 +536,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
         e.key === 'ArrowRight'
       ) {
         e.preventDefault();
-        if (lockedItemIds[selectedItemId]) return;
+        if (isProfileLocked || lockedItemIds[selectedItemId]) return;
 
         const step = e.altKey ? 0.01 : e.shiftKey ? 1.0 : 0.1;
         let dxDelta = 0;
@@ -340,7 +565,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
       // (+ / -: 0.5 pt, Shift + / -: 0.1 pt)
       if (e.key === '+' || e.key === '=' || e.key === '-' || e.key === '_') {
         e.preventDefault();
-        if (lockedItemIds[selectedItemId]) return;
+        if (isProfileLocked || lockedItemIds[selectedItemId]) return;
 
         const step = e.shiftKey ? 0.1 : 0.5;
         const isIncrease = e.key === '+' || e.key === '=';
@@ -362,7 +587,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedItemId, itemOffsets, lockedItemIds, historyIndex, history]);
+  }, [selectedItemId, itemOffsets, lockedItemIds, isProfileLocked, activeHistory, pushHistory]);
 
   // Strip page title during printing to prevent browser header output
   useEffect(() => {
@@ -415,9 +640,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
     hasW2 &&
     !isNetNegative;
 
-  // Print Bill handler (uses currently active calibration values)
-  const handlePrintBill = () => {
-    if (!isFormComplete) return;
+  // Execute the actual browser print
+  const executeBillPrint = () => {
+    flushPendingSave();
     setShowTestMarks(false);
     const savedTitle = document.title;
     document.title = ' ';
@@ -429,8 +654,28 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
     }, 60);
   };
 
+  // Print Bill handler (checks for non-default profile confirmation)
+  const handlePrintBill = () => {
+    if (!isFormComplete) return;
+    if (!isActiveDefault && !skipNonDefaultPrintConfirm) {
+      setDontAskAgainChecked(false);
+      setShowNonDefaultPrintModal(true);
+      return;
+    }
+    executeBillPrint();
+  };
+
+  const handleConfirmNonDefaultPrint = () => {
+    if (dontAskAgainChecked) {
+      setSkipNonDefaultPrintConfirm(true);
+    }
+    setShowNonDefaultPrintModal(false);
+    executeBillPrint();
+  };
+
   // Print Test Sheet handler
   const handlePrintTestSheet = () => {
+    flushPendingSave();
     setShowTestMarks(true);
     if (!formData.customer) {
       setFormData(SAMPLE_DATA);
@@ -445,99 +690,478 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
     }, 150);
   };
 
-  // Calibration Actions
-  const handleSaveCalibration = () => {
-    const time = saveCalibrationToStorage(currentConfig);
-    setSavedConfig({ ...currentConfig });
-    setLastSavedAt(time);
+  // Profile Management Handlers
+  const handleSelectProfile = (profileId: string) => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    if (profileId === currentStore.activeProfileId) return;
+    const nextProf = currentStore.profiles.find((p) => p.id === profileId);
+    if (!nextProf) return;
+
+    const nextStore: ProfileStore = {
+      ...currentStore,
+      activeProfileId: nextProf.id,
+    };
+    commitStore(nextStore);
+
+    if (!sessionBaselineRef.current[nextProf.id]) {
+      sessionBaselineRef.current[nextProf.id] = cloneConfig(nextProf.values);
+    }
+    setHistoryByProfile((prev) =>
+      prev[nextProf.id]
+        ? prev
+        : {
+            ...prev,
+            [nextProf.id]: {
+              stack: [JSON.parse(JSON.stringify(nextProf.values.itemOffsets || {}))],
+              index: 0,
+            },
+          }
+    );
+    loadConfigIntoWorkingState(nextProf.values);
+    setSelectedItemId(null);
+    setSaveStatus('saved');
+    setProfileStatusMessage(null);
+  };
+
+  const handleCreateProfile = (name: string, mode: 'defaults' | 'copy') => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    const uniqueName = makeUniqueProfileName(
+      name,
+      currentStore.profiles.map((p) => p.name)
+    );
+    const sourceValues =
+      mode === 'copy' && active ? cloneConfig(active.values) : cloneConfig(DEFAULT_CALIBRATION);
+    const newProfile = createProfile(uniqueName, sourceValues, false);
+
+    const nextStore: ProfileStore = {
+      ...currentStore,
+      profiles: [...currentStore.profiles, newProfile],
+      activeProfileId: newProfile.id,
+    };
+    commitStore(nextStore);
+    sessionBaselineRef.current[newProfile.id] = cloneConfig(newProfile.values);
+    setHistoryByProfile((prev) => ({
+      ...prev,
+      [newProfile.id]: {
+        stack: [JSON.parse(JSON.stringify(newProfile.values.itemOffsets || {}))],
+        index: 0,
+      },
+    }));
+    loadConfigIntoWorkingState(newProfile.values);
+    setSelectedItemId(null);
+    showStatus('success', `Created profile "${newProfile.name}".`);
+  };
+
+  const handleDuplicateProfile = () => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const copyName = makeUniqueProfileName(
+      `${active.name} Copy`,
+      currentStore.profiles.map((p) => p.name)
+    );
+    const duplicated = createProfile(copyName, active.values, false);
+    const nextStore: ProfileStore = {
+      ...currentStore,
+      profiles: [...currentStore.profiles, duplicated],
+      activeProfileId: duplicated.id,
+    };
+    commitStore(nextStore);
+    sessionBaselineRef.current[duplicated.id] = cloneConfig(duplicated.values);
+    setHistoryByProfile((prev) => ({
+      ...prev,
+      [duplicated.id]: {
+        stack: [JSON.parse(JSON.stringify(duplicated.values.itemOffsets || {}))],
+        index: 0,
+      },
+    }));
+    loadConfigIntoWorkingState(duplicated.values);
+    setSelectedItemId(null);
+    showStatus('success', `Duplicated "${active.name}" as "${duplicated.name}".`);
+  };
+
+  const handleRenameProfile = (newName: string) => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const otherNames = currentStore.profiles
+      .filter((p) => p.id !== active.id)
+      .map((p) => p.name);
+    const finalName = makeUniqueProfileName(newName, otherNames);
+    const now = new Date();
+    const nextStore: ProfileStore = {
+      ...currentStore,
+      profiles: currentStore.profiles.map((p) =>
+        p.id === active.id
+          ? { ...p, name: finalName, modifiedAt: now.toISOString(), lastSavedTime: formatTimeNow(now) }
+          : p
+      ),
+    };
+    commitStore(nextStore);
+    showStatus('success', `Renamed profile to "${finalName}".`);
+  };
+
+  const handleDeleteProfile = () => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    if (currentStore.profiles.length <= 1) return;
+
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const remaining = currentStore.profiles.filter((p) => p.id !== active.id);
+    const nextActive = remaining[0];
+    const nextDefaultId =
+      currentStore.defaultProfileId === active.id ? null : currentStore.defaultProfileId;
+
+    const nextStore: ProfileStore = {
+      ...currentStore,
+      profiles: remaining,
+      activeProfileId: nextActive.id,
+      defaultProfileId: nextDefaultId,
+    };
+    commitStore(nextStore);
+    if (!sessionBaselineRef.current[nextActive.id]) {
+      sessionBaselineRef.current[nextActive.id] = cloneConfig(nextActive.values);
+    }
+    loadConfigIntoWorkingState(nextActive.values);
+    setSelectedItemId(null);
+    showStatus('info', `Deleted profile "${active.name}". Switched to "${nextActive.name}".`);
+  };
+
+  const handleSetDefaultProfile = () => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    commitStore({
+      ...currentStore,
+      defaultProfileId: active.id,
+    });
+    showStatus('success', `"${active.name}" will now load automatically after login.`);
+  };
+
+  const handleToggleLockProfile = () => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const nextLocked = !active.isLocked;
+    commitStore({
+      ...currentStore,
+      profiles: currentStore.profiles.map((p) =>
+        p.id === active.id ? { ...p, isLocked: nextLocked } : p
+      ),
+    });
+    showStatus(
+      nextLocked ? 'info' : 'success',
+      nextLocked
+        ? `Locked "${active.name}". Unlock to make changes.`
+        : `Unlocked "${active.name}". Editing enabled.`
+    );
   };
 
   const handleRevertToSaved = () => {
-    setGlobalOffsetX(savedConfig.globalOffsetX);
-    setGlobalOffsetY(savedConfig.globalOffsetY);
-    setOriginXOffsetCm(savedConfig.originXOffsetCm);
-    setItemOffsets({ ...savedConfig.itemOffsets });
-    setNormalFontSizePt(savedConfig.normalFontSizePt ?? 12);
-    setTitleFontSizePt(savedConfig.titleFontSizePt ?? 20);
-    setNetFontSizePt(savedConfig.netFontSizePt ?? 15);
-    setFontScalePercent(savedConfig.fontScalePercent ?? 100);
-    setSpacingMode(savedConfig.spacingMode ?? 'lock');
-    setShowGrid(savedConfig.showGrid);
-    setShowTestMarks(savedConfig.showTestMarks);
-    setPageOrientation(savedConfig.pageOrientation);
-    setLockedItemIds({ ...(savedConfig.lockedItemIds || {}) });
-    setSnapToHalfMm(savedConfig.snapToHalfMm || false);
-    pushHistory(savedConfig.itemOffsets || {});
+    if (isProfileLocked) return;
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    pendingSaveRef.current = null;
+
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const baseline = cloneConfig(sessionBaselineRef.current[active.id] || active.values);
+    const now = new Date();
+    commitStore({
+      ...currentStore,
+      profiles: currentStore.profiles.map((p) =>
+        p.id === active.id
+          ? {
+              ...p,
+              values: baseline,
+              modifiedAt: now.toISOString(),
+              lastSavedTime: formatTimeNow(now),
+              snapshots: appendSnapshot(p.snapshots, p.values, 'Before revert'),
+            }
+          : p
+      ),
+    });
+    loadConfigIntoWorkingState(baseline);
+    pushHistory(baseline.itemOffsets || {}, active.id);
+    setSaveStatus('saved');
+    showStatus('info', `Reverted "${active.name}" to its starting values.`);
+  };
+
+  const handleRestoreSnapshot = (snapshotId: string) => {
+    if (isProfileLocked) return;
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const snap = active.snapshots.find((s) => s.id === snapshotId);
+    if (!snap) return;
+
+    const restored = cloneConfig(snap.values);
+    const now = new Date();
+    commitStore({
+      ...currentStore,
+      profiles: currentStore.profiles.map((p) =>
+        p.id === active.id
+          ? {
+              ...p,
+              values: restored,
+              modifiedAt: now.toISOString(),
+              lastSavedTime: formatTimeNow(now),
+              snapshots: appendSnapshot(p.snapshots, p.values, 'Before restore'),
+            }
+          : p
+      ),
+    });
+    loadConfigIntoWorkingState(restored);
+    pushHistory(restored.itemOffsets || {}, active.id);
+    showStatus('success', `Restored "${active.name}" to version from ${snap.timeLabel}.`);
+  };
+
+  const handleCopyFromProfile = (sourceProfileId: string, scope: CopyScope) => {
+    if (isProfileLocked) return;
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    const source = currentStore.profiles.find((p) => p.id === sourceProfileId);
+    if (!active || !source) return;
+
+    const merged = applyCopiedValues(active.values, source.values, scope);
+    const now = new Date();
+    commitStore({
+      ...currentStore,
+      profiles: currentStore.profiles.map((p) =>
+        p.id === active.id
+          ? {
+              ...p,
+              values: merged,
+              modifiedAt: now.toISOString(),
+              lastSavedTime: formatTimeNow(now),
+              snapshots: appendSnapshot(p.snapshots, p.values, `Before copy from ${source.name}`),
+            }
+          : p
+      ),
+    });
+    loadConfigIntoWorkingState(merged);
+    pushHistory(merged.itemOffsets || {}, active.id);
+    const scopeLabel =
+      scope === 'all'
+        ? 'all settings'
+        : scope === 'positions'
+        ? 'positions'
+        : scope === 'fonts'
+        ? 'font sizes'
+        : 'global offsets';
+    showStatus('success', `Copied ${scopeLabel} from "${source.name}" into "${active.name}".`);
   };
 
   const handleResetFactoryDefaults = () => {
-    if (
-      window.confirm(
-        'Reset ALL items, offsets, and font settings to original factory defaults?\n\nThis will zero all hardware offsets, restore default font sizes (12 / 20 / 15 pt), scale (100%), unlock items, and clear all per-item movements.'
-      )
-    ) {
-      setGlobalOffsetX(DEFAULT_CALIBRATION.globalOffsetX);
-      setGlobalOffsetY(DEFAULT_CALIBRATION.globalOffsetY);
-      setOriginXOffsetCm(DEFAULT_CALIBRATION.originXOffsetCm);
-      setItemOffsets({});
-      setNormalFontSizePt(DEFAULT_CALIBRATION.normalFontSizePt);
-      setTitleFontSizePt(DEFAULT_CALIBRATION.titleFontSizePt);
-      setNetFontSizePt(DEFAULT_CALIBRATION.netFontSizePt);
-      setFontScalePercent(DEFAULT_CALIBRATION.fontScalePercent);
-      setSpacingMode(DEFAULT_CALIBRATION.spacingMode);
-      setShowGrid(DEFAULT_CALIBRATION.showGrid);
-      setShowTestMarks(DEFAULT_CALIBRATION.showTestMarks);
-      setPageOrientation(DEFAULT_CALIBRATION.pageOrientation);
-      setLockedItemIds({});
-      setSnapToHalfMm(false);
-      pushHistory({});
-    }
+    if (isProfileLocked) return;
+    setShowResetConfirmModal(true);
   };
 
-  const handleExportSettings = () => {
-    const exportData = {
-      ...currentConfig,
-      exportedAt: new Date().toISOString(),
-      version: '2.0',
-      printer: 'EPSON LQ-310',
-    };
-    const jsonStr = JSON.stringify(exportData, null, 2);
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `epson-lq310-calibration-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  const handleConfirmResetFactoryDefaults = () => {
+    setShowResetConfirmModal(false);
+    if (isProfileLocked) return;
+    flushPendingSave();
+
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+
+    const defaults = cloneConfig(DEFAULT_CALIBRATION);
+    const now = new Date();
+    commitStore({
+      ...currentStore,
+      profiles: currentStore.profiles.map((p) =>
+        p.id === active.id
+          ? {
+              ...p,
+              values: defaults,
+              modifiedAt: now.toISOString(),
+              lastSavedTime: formatTimeNow(now),
+              snapshots: appendSnapshot(p.snapshots, p.values, 'Before reset to original'),
+            }
+          : p
+      ),
+    });
+    loadConfigIntoWorkingState(defaults);
+    pushHistory({}, active.id);
+    showStatus('info', `Reset "${active.name}" to original factory defaults.`);
   };
 
-  const handleImportSettings = (imported: Partial<CalibrationConfig>) => {
-    if (typeof imported.globalOffsetX === 'number') setGlobalOffsetX(imported.globalOffsetX);
-    if (typeof imported.globalOffsetY === 'number') setGlobalOffsetY(imported.globalOffsetY);
-    if (typeof imported.originXOffsetCm === 'number') setOriginXOffsetCm(imported.originXOffsetCm);
-    if (imported.itemOffsets && typeof imported.itemOffsets === 'object') {
-      setItemOffsets(imported.itemOffsets);
-      pushHistory(imported.itemOffsets);
+  const handleExportSingleProfile = () => {
+    flushPendingSave();
+    const currentStore = profileStoreRef.current;
+    const active = currentStore.profiles.find((p) => p.id === currentStore.activeProfileId);
+    if (!active) return;
+    exportSingleProfile(active);
+    showStatus('success', `Exported profile "${active.name}".`);
+  };
+
+  const handleExportAllProfiles = () => {
+    flushPendingSave();
+    exportAllProfiles(profileStoreRef.current);
+    showStatus('success', `Exported all ${profileStoreRef.current.profiles.length} profiles.`);
+  };
+
+  // Sequential import processor (pauses on name conflicts to prompt Replace vs Name (2))
+  const processImportQueue = useCallback(
+    (
+      candidates: ImportedProfileCandidate[],
+      startIndex: number,
+      importedCountSoFar = 0
+    ) => {
+      let idx = startIndex;
+      let count = importedCountSoFar;
+      let workingStore = profileStoreRef.current;
+      let lastImportedId: string | null = null;
+
+      while (idx < candidates.length) {
+        const cand = candidates[idx];
+        const existing = workingStore.profiles.find(
+          (p) => p.name.trim().toLowerCase() === cand.name.trim().toLowerCase()
+        );
+        if (existing) {
+          setImportQueue({
+            candidates,
+            index: idx,
+            defaultNameHint: cand.isDefaultHint ? cand.name : null,
+          });
+          if (count > 0 && lastImportedId) {
+            commitStore(workingStore);
+          }
+          return;
+        }
+
+        const newProf = createProfile(cand.name, cand.values, cand.isLocked);
+        workingStore = {
+          ...workingStore,
+          profiles: [...workingStore.profiles, newProf],
+          defaultProfileId: cand.isDefaultHint ? newProf.id : workingStore.defaultProfileId,
+        };
+        lastImportedId = newProf.id;
+        count += 1;
+        idx += 1;
+      }
+
+      if (count > 0) {
+        commitStore(workingStore);
+        if (lastImportedId) {
+          const added = workingStore.profiles.find((p) => p.id === lastImportedId);
+          if (added) {
+            commitStore({ ...workingStore, activeProfileId: added.id });
+            sessionBaselineRef.current[added.id] = cloneConfig(added.values);
+            loadConfigIntoWorkingState(added.values);
+          }
+        }
+        showStatus('success', `Imported ${count} profile${count === 1 ? '' : 's'}.`);
+      }
+      setImportQueue(null);
+    },
+    [commitStore, loadConfigIntoWorkingState, showStatus]
+  );
+
+  const handleImportCandidates = (candidates: ImportedProfileCandidate[]) => {
+    flushPendingSave();
+    processImportQueue(candidates, 0, 0);
+  };
+
+  const handleResolveImportConflict = (action: 'replace' | 'keep' | 'cancel') => {
+    if (!importQueue) return;
+    if (action === 'cancel') {
+      setImportQueue(null);
+      showStatus('info', 'Import canceled.');
+      return;
     }
-    if (typeof imported.normalFontSizePt === 'number') setNormalFontSizePt(imported.normalFontSizePt);
-    if (typeof imported.titleFontSizePt === 'number') setTitleFontSizePt(imported.titleFontSizePt);
-    if (typeof imported.netFontSizePt === 'number') setNetFontSizePt(imported.netFontSizePt);
-    if (typeof imported.fontScalePercent === 'number') setFontScalePercent(imported.fontScalePercent);
-    if (imported.spacingMode === 'lock' || imported.spacingMode === 'scale') {
-      setSpacingMode(imported.spacingMode);
+
+    const { candidates, index } = importQueue;
+    const cand = candidates[index];
+    const currentStore = profileStoreRef.current;
+    const now = new Date();
+    let updatedStore: ProfileStore;
+    let targetId: string;
+
+    if (action === 'replace') {
+      const existing = currentStore.profiles.find(
+        (p) => p.name.trim().toLowerCase() === cand.name.trim().toLowerCase()
+      );
+      if (existing) {
+        targetId = existing.id;
+        updatedStore = {
+          ...currentStore,
+          profiles: currentStore.profiles.map((p) =>
+            p.id === existing.id
+              ? {
+                  ...p,
+                  values: cloneConfig(cand.values),
+                  isLocked: cand.isLocked,
+                  modifiedAt: now.toISOString(),
+                  lastSavedTime: formatTimeNow(now),
+                  snapshots: appendSnapshot(p.snapshots, p.values, 'Before import replace'),
+                }
+              : p
+          ),
+          defaultProfileId: cand.isDefaultHint ? existing.id : currentStore.defaultProfileId,
+        };
+      } else {
+        const created = createProfile(cand.name, cand.values, cand.isLocked);
+        targetId = created.id;
+        updatedStore = {
+          ...currentStore,
+          profiles: [...currentStore.profiles, created],
+        };
+      }
+    } else {
+      const uniqueName = makeUniqueProfileName(
+        cand.name,
+        currentStore.profiles.map((p) => p.name)
+      );
+      const created = createProfile(uniqueName, cand.values, cand.isLocked);
+      targetId = created.id;
+      updatedStore = {
+        ...currentStore,
+        profiles: [...currentStore.profiles, created],
+        defaultProfileId: cand.isDefaultHint ? created.id : currentStore.defaultProfileId,
+      };
     }
-    if (typeof imported.showGrid === 'boolean') setShowGrid(imported.showGrid);
-    if (typeof imported.showTestMarks === 'boolean') setShowTestMarks(imported.showTestMarks);
-    if (imported.pageOrientation === 'landscape' || imported.pageOrientation === 'portrait') {
-      setPageOrientation(imported.pageOrientation);
+
+    updatedStore = { ...updatedStore, activeProfileId: targetId };
+    commitStore(updatedStore);
+    const activeAfter = updatedStore.profiles.find((p) => p.id === targetId);
+    if (activeAfter) {
+      sessionBaselineRef.current[targetId] = cloneConfig(activeAfter.values);
+      loadConfigIntoWorkingState(activeAfter.values);
     }
-    if (imported.lockedItemIds && typeof imported.lockedItemIds === 'object') {
-      setLockedItemIds(imported.lockedItemIds);
-    }
-    if (typeof imported.snapToHalfMm === 'boolean') {
-      setSnapToHalfMm(imported.snapToHalfMm);
+
+    if (index + 1 < candidates.length) {
+      setImportQueue(null);
+      processImportQueue(candidates, index + 1, 1);
+    } else {
+      setImportQueue(null);
+      showStatus(
+        'success',
+        action === 'replace'
+          ? `Replaced profile "${cand.name}".`
+          : `Imported profile as "${activeAfter?.name}".`
+      );
     }
   };
 
@@ -591,9 +1215,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
               <span className="px-2 py-0.5 text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded">
                 READY
               </span>
-              {isDirty && (
+              {saveStatus === 'saving' && (
                 <span className="px-2 py-0.5 text-[10px] font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded">
-                  UNSAVED
+                  SAVING…
+                </span>
+              )}
+              {isProfileLocked && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono bg-red-950/70 text-red-300 border border-red-700/60 rounded">
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>LOCKED</span>
                 </span>
               )}
             </div>
@@ -627,7 +1257,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
 
           <button
             type="button"
-            onClick={onLogout}
+            onClick={() => {
+              flushPendingSave();
+              onLogout();
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-900 hover:bg-red-950/60 border border-stone-800 hover:border-red-800/80 text-stone-400 hover:text-red-300 text-xs font-mono rounded-lg cursor-pointer transition"
           >
             <LogOut className="w-3.5 h-3.5" />
@@ -666,7 +1299,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
             >
               <Sliders className="w-4 h-4" />
               <span>Calibration Tools</span>
-              {isDirty && <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />}
+              {saveStatus === 'saving' && (
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+              )}
             </button>
           </div>
 
@@ -931,8 +1566,49 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                   )}
                 </div>
 
-                {/* Print Action Button */}
-                <div className="pt-2">
+                {/* Compact Profile Selector + Print Action Button */}
+                <div className="pt-2 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-stone-950/80 border border-stone-800 rounded-lg px-3 py-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[10px] font-mono text-stone-400 uppercase shrink-0">
+                        Profile:
+                      </span>
+                      <select
+                        aria-label="Select calibration profile for printing"
+                        value={activeProfile.id}
+                        onChange={(e) => handleSelectProfile(e.target.value)}
+                        className="px-2 py-1 bg-stone-900 border border-stone-700 rounded text-xs font-mono font-bold text-amber-300 focus:outline-none focus:border-amber-500 cursor-pointer max-w-[200px]"
+                      >
+                        {profileStore.profiles.map((p) => (
+                          <option key={p.id} value={p.id} className="bg-stone-900 text-stone-100">
+                            {p.name}
+                            {p.id === profileStore.defaultProfileId ? ' ★' : ''}
+                            {p.isLocked ? ' 🔒' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                      {isActiveDefault ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-400" />
+                          <span>Default</span>
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">
+                          Non-default
+                        </span>
+                      )}
+                      {isProfileLocked && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-950/60 text-red-300 border border-red-700/50">
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>Locked</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     onClick={handlePrintBill}
@@ -948,7 +1624,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                   </button>
 
                   {!isFormComplete && (
-                    <p className="text-[11px] text-stone-500 font-mono text-center mt-2">
+                    <p className="text-[11px] text-stone-500 font-mono text-center">
                       {isNetNegative
                         ? 'Print disabled: Net Weight cannot be negative.'
                         : 'Print disabled: Fill Customer, Product, Vehicle, and all 1st & 2nd Weight fields.'}
@@ -960,9 +1636,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
               {/* Collapsible Print Instructions (compact, stays out of the way) */}
               <PrintInstructionsCard
                 pageOrientation={pageOrientation}
-                onToggleOrientation={() =>
-                  setPageOrientation((p) => (p === 'landscape' ? 'portrait' : 'landscape'))
-                }
+                onToggleOrientation={() => {
+                  if (isProfileLocked) return;
+                  setPageOrientation((p) => (p === 'landscape' ? 'portrait' : 'landscape'));
+                }}
                 defaultExpanded={false}
               />
             </div>
@@ -1006,26 +1683,42 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                 onUpdateItemOffset={handleUpdateItemOffset}
                 onPrintTestSheet={handlePrintTestSheet}
                 onResetFactoryDefaults={handleResetFactoryDefaults}
-                onSaveCalibration={handleSaveCalibration}
                 onRevertToSaved={handleRevertToSaved}
-                onExportSettings={handleExportSettings}
-                onImportSettings={handleImportSettings}
-                isDirty={isDirty}
-                lastSavedAt={lastSavedAt}
+                canRevert={canRevert}
                 selectedItemId={selectedItemId}
                 setSelectedItemId={setSelectedItemId}
                 measuredCm={screenCal.measuredCm}
                 screenScale={screenCal.screenScale}
                 onChangeMeasuredCm={handleChangeMeasuredCm}
                 onResetScreenCalibration={handleResetScreenCalibration}
+                profiles={profileStore.profiles}
+                activeProfile={activeProfile}
+                defaultProfileId={profileStore.defaultProfileId}
+                saveStatus={saveStatus}
+                profileStatusMessage={profileStatusMessage}
+                onDismissProfileStatusMessage={() => setProfileStatusMessage(null)}
+                onShowProfileStatusMessage={showStatus}
+                onSelectProfile={handleSelectProfile}
+                onCreateProfile={handleCreateProfile}
+                onDuplicateProfile={handleDuplicateProfile}
+                onRenameProfile={handleRenameProfile}
+                onDeleteProfile={handleDeleteProfile}
+                onSetDefaultProfile={handleSetDefaultProfile}
+                onToggleLockProfile={handleToggleLockProfile}
+                onRestoreSnapshot={handleRestoreSnapshot}
+                onCopyFromProfile={handleCopyFromProfile}
+                onExportSingleProfile={handleExportSingleProfile}
+                onExportAllProfiles={handleExportAllProfiles}
+                onImportCandidates={handleImportCandidates}
               />
 
               {/* Collapsible Print Instructions Card below calibration */}
               <PrintInstructionsCard
                 pageOrientation={pageOrientation}
-                onToggleOrientation={() =>
-                  setPageOrientation((p) => (p === 'landscape' ? 'portrait' : 'landscape'))
-                }
+                onToggleOrientation={() => {
+                  if (isProfileLocked) return;
+                  setPageOrientation((p) => (p === 'landscape' ? 'portrait' : 'landscape'));
+                }}
                 defaultExpanded={false}
               />
             </div>
@@ -1048,6 +1741,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
               <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-stone-300">
                 <span className="font-bold text-amber-400">LIVE PREVIEW</span>
                 <span className="text-stone-600">|</span>
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-800 border border-stone-700 text-[10px] text-amber-300 font-bold"
+                  title="Currently loaded calibration profile"
+                >
+                  {isProfileLocked && <Lock className="w-2.5 h-2.5 text-red-400" />}
+                  <span>Profile: {activeProfile.name}</span>
+                </span>
                 <span className="text-[11px] text-stone-400">
                   21.5 × 14.0 cm ({pageOrientation})
                 </span>
@@ -1220,6 +1920,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
                       snapToHalfMm={snapToHalfMm}
                       previewZoom={previewZoom}
                       screenScale={screenCal.screenScale}
+                      isProfileLocked={isProfileLocked}
                     />
                   </div>
                 </div>
@@ -1249,6 +1950,70 @@ export const Dashboard: React.FC<DashboardProps> = ({ onLogout }) => {
           )}
         </div>
       </main>
+
+      {/* Modal: Non-default profile print confirmation */}
+      {showNonDefaultPrintModal && (
+        <div className="screen-only fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-stone-900 border border-amber-500/60 rounded-xl shadow-2xl w-full max-w-md p-5 space-y-4 font-mono">
+            <div className="flex items-center gap-2 text-amber-400 border-b border-stone-800 pb-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <h3 className="text-sm font-bold">Printing with Non-Default Profile</h3>
+            </div>
+            <p className="text-xs text-stone-200 leading-relaxed">
+              Printing with profile: <strong className="text-amber-300">{activeProfile.name}</strong>
+            </p>
+            <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={dontAskAgainChecked}
+                onChange={(e) => setDontAskAgainChecked(e.target.checked)}
+                className="rounded border-stone-600 text-amber-500 focus:ring-amber-500 bg-stone-950 w-4 h-4"
+              />
+              <span>Don&apos;t ask again this session</span>
+            </label>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNonDefaultPrintModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmNonDefaultPrint}
+                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold text-xs cursor-pointer"
+              >
+                Print Bill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Import Name Conflict Resolution */}
+      {importQueue && importQueue.candidates[importQueue.index] && (
+        <ImportConflictModal
+          candidateName={importQueue.candidates[importQueue.index].name}
+          suggestedNewName={makeUniqueProfileName(
+            importQueue.candidates[importQueue.index].name,
+            profileStore.profiles.map((p) => p.name)
+          )}
+          remainingCount={importQueue.candidates.length - importQueue.index}
+          onReplace={() => handleResolveImportConflict('replace')}
+          onKeepBoth={() => handleResolveImportConflict('keep')}
+          onCancelAll={() => handleResolveImportConflict('cancel')}
+        />
+      )}
+
+      {/* Modal: Reset Active Profile Confirmation */}
+      {showResetConfirmModal && (
+        <ResetProfileConfirmModal
+          profileName={activeProfile.name}
+          onConfirm={handleConfirmResetFactoryDefaults}
+          onCancel={() => setShowResetConfirmModal(false)}
+        />
+      )}
     </div>
   );
 };

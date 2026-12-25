@@ -44,6 +44,7 @@ interface BillViewProps {
   snapToHalfMm?: boolean;
   previewZoom?: number;
   screenScale?: number;
+  isProfileLocked?: boolean;
 }
 
 export const BillView: React.FC<BillViewProps> = ({
@@ -69,6 +70,7 @@ export const BillView: React.FC<BillViewProps> = ({
   snapToHalfMm = false,
   previewZoom = 1,
   screenScale = 1,
+  isProfileLocked = false,
 }) => {
   // Drag state refs
   const dragRef = useRef<{
@@ -136,8 +138,8 @@ export const BillView: React.FC<BillViewProps> = ({
     if (e.button !== 0) return;
     onSelectItem?.(itemId);
 
-    if (lockedItemIds[itemId]) {
-      return; // Locked item cannot be moved
+    if (isProfileLocked || lockedItemIds[itemId]) {
+      return; // Locked profile or item cannot be moved
     }
 
     const target = e.currentTarget;
@@ -169,7 +171,7 @@ export const BillView: React.FC<BillViewProps> = ({
     if (e.button !== 0) return;
     e.stopPropagation();
 
-    if (lockedItemIds[itemId]) return;
+    if (isProfileLocked || lockedItemIds[itemId]) return;
 
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
@@ -484,7 +486,7 @@ export const BillView: React.FC<BillViewProps> = ({
         }
 
         const isSelected = selectedItemId === item.id;
-        const isLocked = !!lockedItemIds[item.id];
+        const isLocked = isProfileLocked || !!lockedItemIds[item.id];
 
         // Absolute coordinates in cm for tooltip readout
         const currentAbsoluteXcm = item.x + originXOffsetCm + totalOffsetXmm / 10;
@@ -543,30 +545,48 @@ export const BillView: React.FC<BillViewProps> = ({
 
                   {isLocked && (
                     <span className="px-1 py-0.2 bg-red-900/60 text-red-300 rounded text-[9px] font-bold">
-                      LOCKED
+                      {isProfileLocked ? 'PROFILE LOCKED' : 'LOCKED'}
                     </span>
                   )}
 
                   {/* Lock / Unlock Toggle Button */}
                   <button
                     type="button"
+                    disabled={isProfileLocked}
                     onClick={() => onToggleLockItem?.(item.id)}
-                    className={`p-1 rounded cursor-pointer transition ${
-                      isLocked
-                        ? 'bg-amber-500/20 text-amber-400 hover:bg-amber-500/30'
-                        : 'text-stone-400 hover:text-stone-200 hover:bg-stone-800'
+                    className={`p-1 rounded transition ${
+                      isProfileLocked
+                        ? 'opacity-40 cursor-not-allowed text-stone-500'
+                        : isLocked
+                        ? 'bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 cursor-pointer'
+                        : 'text-stone-400 hover:text-stone-200 hover:bg-stone-800 cursor-pointer'
                     }`}
-                    title={isLocked ? 'Unlock item for movement' : 'Lock item to prevent accidental movement'}
+                    title={
+                      isProfileLocked
+                        ? 'Unlock the active profile to edit item locks'
+                        : isLocked
+                        ? 'Unlock item for movement'
+                        : 'Lock item to prevent accidental movement'
+                    }
                   >
-                    {isLocked ? <Lock className="w-3 h-3 text-amber-400" /> : <Unlock className="w-3 h-3" />}
+                    {lockedItemIds[item.id] ? <Lock className="w-3 h-3 text-amber-400" /> : <Unlock className="w-3 h-3" />}
                   </button>
 
                   {/* Reset this item to original defaults */}
                   <button
                     type="button"
+                    disabled={isProfileLocked}
                     onClick={() => onResetItem?.(item.id)}
-                    className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-800 hover:bg-stone-750 text-stone-300 hover:text-amber-300 border border-stone-700 cursor-pointer transition"
-                    title="Reset this item to factory BILL default position and font size"
+                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-800 text-stone-300 border border-stone-700 transition ${
+                      isProfileLocked
+                        ? 'opacity-40 cursor-not-allowed'
+                        : 'hover:bg-stone-750 hover:text-amber-300 cursor-pointer'
+                    }`}
+                    title={
+                      isProfileLocked
+                        ? 'Unlock the active profile to reset this item'
+                        : 'Reset this item to factory BILL default position and font size'
+                    }
                   >
                     <RotateCcw className="w-2.5 h-2.5 text-amber-400" />
                     <span>Reset</span>
